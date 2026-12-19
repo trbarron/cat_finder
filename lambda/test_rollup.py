@@ -128,6 +128,7 @@ class TestRollUp(unittest.TestCase):
             self.source.put_item(row)
 
     def run_handler(self):
+        cleanup._CLIENTS = None
         resources = MagicMock()
         resources.Table.side_effect = lambda name: self.source if name == 'catData' else self.summary
         with patch.object(cleanup.boto3, 'resource', return_value=resources), \
@@ -174,6 +175,7 @@ class TestDetailsEndpoint(unittest.TestCase):
     """The details response is identical whether old days are raw or summarised."""
 
     def response_for(self, rollup_items, raw_items):
+        details._TABLES = None
         tables = {'catData': FakeTable(('Date', 'Timestamp'), page_size=100),
                   'catDataRollup': FakeTable(('Date',), page_size=100)}
         for row in raw_items:

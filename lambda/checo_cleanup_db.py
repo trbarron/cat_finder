@@ -1,10 +1,10 @@
-import boto3
-from botocore.exceptions import ClientError
-from boto3.dynamodb.conditions import Attr
+import json
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-import json
+import boto3
+from boto3.dynamodb.conditions import Attr
+from botocore.exceptions import ClientError
 
 SOURCE_TABLE = 'catData'
 SUMMARY_TABLE = 'catDataRollup'
@@ -21,6 +21,17 @@ CATS = ('tuni', 'checo')
 # Labels meaning "no cat detected" - not work time for anyone
 NO_CAT_LABELS = ('none', 'neither')
 
+_CLIENTS = None
+
+
+def _get_clients():
+    global _CLIENTS
+    if _CLIENTS is None:
+        dynamodb = boto3.resource('dynamodb')
+        s3 = boto3.client('s3')
+        _CLIENTS = (s3, dynamodb.Table(SOURCE_TABLE), dynamodb.Table(SUMMARY_TABLE))
+    return _CLIENTS
+
 
 def to_plain(value):
     """Convert DynamoDB Decimals (recursively) to int/float for JSON."""
@@ -35,8 +46,7 @@ def to_plain(value):
 
 def parse_timestamp(timestamp_str):
     """Parse timestamp string into datetime object, handling different formats."""
-    formats = ['%Y-%m-%d_%H-%M-%S', '%Y-%m-%d']
-    for fmt in formats:
+    for fmt in ('%Y-%m-%d_%H-%M-%S', '%Y-%m-%d'):
         try:
             return datetime.strptime(timestamp_str, fmt)
         except ValueError:
@@ -135,10 +145,7 @@ def roll_up_day(s3, source_table, summary_table, date, day_rows):
 
 
 def lambda_handler(event, context):
-    dynamodb = boto3.resource('dynamodb')
-    s3 = boto3.client('s3')
-    source_table = dynamodb.Table(SOURCE_TABLE)
-    summary_table = dynamodb.Table(SUMMARY_TABLE)
+    s3, source_table, summary_table = _get_clients()
 
     # Keep yesterday and today in catData for the live endpoints
     cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).strftime('%Y-%m-%d')
@@ -153,5 +160,5 @@ def lambda_handler(event, context):
 
     return {
         'statusCode': 200,
-        'body': f'Successfully aggregated data for {len(rows_by_date)} days'
+        'body': f'Successfully aggregated data for {len(rows_by_date)} days',
     }

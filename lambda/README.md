@@ -6,9 +6,10 @@ into the Lambda console), so keep this directory in sync when editing
 either side.
 
 > **Deployment status:** all four files match the code deployed in us-west-2
-> as of 2026-10-02, including the version-2 rollup (all 642 historical days
-> migrated). That cut the details endpoint from ~23 s to ~0.65 s per
-> request with an identical response.
+> (`python3.12` / `arm64`) as of 2026-12-18, including module-scope `boto3`
+> client reuse, `checoRestEndpoint` `ProjectionExpression` + `WARNING` log
+> level, right-sized memory (`checoRestEndpointDetails` 512 MB, `getCatImage`
+> 256 MB), and the version-2 rollup (all 642 historical days migrated).
 
 ## Deployment map
 
@@ -19,7 +20,7 @@ either side.
 | `get_cat_image.py` | `getCatImage` | API Gateway `nj3ho46btl`, `GET /checoStage/checoRestEndpoint/image` | reads `catImageURL`, S3 `catbucketimages` |
 | `checo_cleanup_db.py` | `ChecoCleanUpDB` | EventBridge rule `CatDataRollup`, daily 02:00 UTC | archives old `catData` rows to S3, writes per-day summaries to `catDataRollup` |
 
-All run on Python 3.12. The two `checoRestEndpoint*` functions share the IAM
+All run on Python 3.12 (`arm64`). The two `checoRestEndpoint*` functions share the IAM
 role `checoRestEndpoint-role-eze0wrv5`, which can only read `catData` and
 `catDataRollup` (`iam/checo-api-tables-policy.json`, deployed as
 `getChecoTable2Policy`); `getCatImage` has its own role, and

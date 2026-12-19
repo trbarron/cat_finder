@@ -17,6 +17,18 @@ CATS = ('tuni', 'checo')
 # Labels meaning "no cat detected" - not work time for anyone
 NO_CAT_LABELS = ('none', 'neither')
 
+MOUNTAIN_TZ = ZoneInfo("America/Denver")
+
+_TABLES = None
+
+
+def _get_tables():
+    global _TABLES
+    if _TABLES is None:
+        dynamodb = boto3.resource('dynamodb')
+        _TABLES = (dynamodb.Table('catData'), dynamodb.Table('catDataRollup'))
+    return _TABLES
+
 
 def flatten_dynamodb_item(item):
     """Flatten a DynamoDB item by removing type indicators."""
@@ -37,8 +49,7 @@ def flatten_dynamodb_item(item):
 
 def parse_timestamp(timestamp_str):
     """Parse timestamp string into datetime object, handling different formats."""
-    formats = ['%Y-%m-%d_%H-%M-%S', '%Y-%m-%d']
-    for fmt in formats:
+    for fmt in ('%Y-%m-%d_%H-%M-%S', '%Y-%m-%d'):
         try:
             return datetime.strptime(timestamp_str, fmt)
         except ValueError:
@@ -99,12 +110,9 @@ def work_time_fine_grain(entry_count):
 
 
 def lambda_handler(event, context):
-    dynamodb = boto3.resource('dynamodb')
-    table1 = dynamodb.Table('catData')
-    table2 = dynamodb.Table('catDataRollup')
+    table1, table2 = _get_tables()
 
-    mountain_tz = ZoneInfo("America/Denver")
-    now = datetime.now(mountain_tz)
+    now = datetime.now(MOUNTAIN_TZ)
     today = now.strftime('%Y-%m-%d')
     thirty_days_ago = (now - timedelta(days=30)).strftime('%Y-%m-%d')
     seven_days_ago = (now - timedelta(days=7)).strftime('%Y-%m-%d')
@@ -146,18 +154,18 @@ def lambda_handler(event, context):
     for item in all_items:
         timestamp_str = item.get('Timestamp') or item.get('Date')
         if not timestamp_str:
-            continue  # Skip items without a recognizable timestamp
+            continue
 
         item_timestamp = parse_timestamp(timestamp_str)
         if not item_timestamp:
-            continue  # Skip items with unparseable timestamps
+            continue
 
         label = item.get('label')
         if label in NO_CAT_LABELS:
             continue
 
         # Timestamps are written by the Pi in Mountain Time
-        item_timestamp = item_timestamp.replace(tzinfo=mountain_tz)
+        item_timestamp = item_timestamp.replace(tzinfo=MOUNTAIN_TZ)
         item_date = item_timestamp.strftime('%Y-%m-%d')
         cat_key = label if label in CATS else 'other'
 
@@ -215,13 +223,11 @@ def lambda_handler(event, context):
         "is_present": is_present,
         "cat": cat,
         "per_cat_work_time": per_cat_work_time,
-        "work_time_histogram": histogram_for_recharts
+        "work_time_histogram": histogram_for_recharts,
     }
-
-    json_body = json.dumps(response_body)
 
     return {
         'statusCode': 200,
-        'body': json_body,
-        'isBase64Encoded': False
+        'body': json.dumps(response_body),
+        'isBase64Encoded': False,
     }
