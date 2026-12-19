@@ -27,7 +27,7 @@ class Config:
     generate_model: str = DEFAULT_MODEL
     # How many times the generator may call try_test for one mutant.
     max_attempts: int = 5
-    # A new test must pass this many separate runs on the original code.
+    # Additional passes required after the first pass on the original code.
     flaky_runs: int = 3
     # Longer generated tests are rejected: they are usually mocking the world.
     max_test_lines: int = 60
@@ -87,3 +87,11 @@ def load_config(root: Path | None = None) -> Config:
     kwargs["generate_model"] = os.getenv("AGENTIC_GENERATE_MODEL") or kwargs.get("generate_model", DEFAULT_MODEL)
 
     return Config(root=root, source_paths=list(source_paths), test_file=test_file, extra=section, **kwargs)
+
+
+def subprocess_env() -> dict[str, str]:
+    """Do not forward credentials used by the loop to pytest or mutmut."""
+    env = os.environ.copy()
+    for name in ("OPENAI_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "MUTANT_UNDER_TEST"):
+        env.pop(name, None)
+    return env

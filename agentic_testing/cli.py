@@ -14,7 +14,7 @@ import argparse
 import os
 import sys
 
-from . import pipeline, reporting
+from . import github, mutation, pipeline, reporting
 from .config import load_config
 
 
@@ -77,7 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     if not argv or argv[0] not in {"run", "stats", "-h", "--help"}:
         argv.insert(0, "run")
     args = build_parser().parse_args(argv)
-    _load_env()
+    if args.command == "run" and not args.no_llm:
+        _load_env()
     cfg = load_config()
 
     if args.command == "stats":
@@ -125,6 +126,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         pipeline.run(cfg, opts, llm, approve=_approver if interactive else None)
+    except (github.GitHubError, mutation.MutmutError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print("\nStopped. The test file is back to its last accepted state.", file=sys.stderr)
         return 130

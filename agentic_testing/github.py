@@ -93,7 +93,6 @@ def open_test_prs(
         branch = f"agentic-test/{_slug(name)}-{group[0].mutant.rsplit('_', 1)[-1] if len(group) == 1 else len(group)}-{run_id}"
         try:
             with base_worktree(cfg, base) as wt:
-                _run(["git", "switch", "-c", branch], wt)
                 test_path = wt / cfg.test_file
                 nodes = []
                 for o in group:
@@ -109,11 +108,13 @@ def open_test_prs(
                 else:
                     msg = f"test: add {len(group)} tests from mutation testing\n\n" + "\n".join(f"- {o.mutant}" for o in group)
                 _run(["git", "commit", "-q", "-m", msg], wt)
-                _run(["git", "push", "-q", "-u", "origin", branch], wt)
+                _run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}"], wt)
                 title = f"test: kill mutant in {name}" if len(group) == 1 else f"test: {len(group)} tests from mutation testing"
                 proc = _run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", title[:72],
                              "--body", pr_body(group, triaged), "--label", cfg.pr_label], wt)
                 url = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+                if not url:
+                    raise GitHubError("gh returned no PR URL")
                 results.append({"mutants": [o.mutant for o in group], "branch": branch, "url": url, "error": None})
                 print(f"  PR: {url}")
         except (GitHubError, EditError) as e:
@@ -140,8 +141,8 @@ def file_issues(cfg: Config, reports: list[dict]) -> list[dict]:
 
 
 def comment_on_pr(cfg: Config, pr: str, body: str) -> str | None:
-    """Update this account's last comment on the PR, or add one, so reruns do not pile up."""
-    proc = _run(["gh", "pr", "comment", pr, "--edit-last", "--body", body], cfg.root, check=False)
-    if proc.returncode != 0:
-        proc = _run(["gh", "pr", "comment", pr, "--body", body], cfg.root, check=False)
-    return proc.stdout.strip() if proc.returncode == 0 else None
+    """Post a new comment without editing unrelated comments by the same user."""
+    proc = _run(["gh", "pr", "comment", pr, "--body", body], cfg.root, check=False)
+    if proc.returncode:
+        raise GitHubError(f"Could not post on PR {pr}: {proc.stderr.strip()}")
+    return proc.stdout.strip()

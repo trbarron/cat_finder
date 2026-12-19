@@ -11,5 +11,5 @@
 - To control timestamps or file names, patch `cat_finder.datetime` and `cat_finder.uuid`.
 - main() loops forever and talks to hardware. Prefer testing the helper it calls. If
   main() itself must run, patch `cat_finder.time.sleep` to raise KeyboardInterrupt so
-  one loop iteration runs, and patch load_dotenv, boto3, IMX500, Picamera2 and
-  pigpio.pi as TestMainEnvValidation and TestButtonPressed do.
+  one iteration runs. Mock the camera, model, GPIO, AWS, settings and output streams.
+  When run_cycle is available, call it directly to exercise a single capture.

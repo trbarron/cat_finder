@@ -1,6 +1,6 @@
 # agentic_testing
 
-This package finds the bugs your tests would miss, and then writes the missing tests.
+Find changes that the test suite misses. Run offline to review the gaps, or use a model to propose tests and flag possible bugs.
 
 mutmut makes small changes ("mutants") to the code and runs the tests against each one. A mutant that no test catches is "open". An LLM triages every open mutant into one of three outcomes:
 
@@ -16,6 +16,7 @@ To bring this to another repository, see [PLAYBOOK.md](PLAYBOOK.md).
 
 ```bash
 uv sync                                          # dev + agentic dependency groups
+uv run python -m agentic_testing --no-llm       # full offline baseline
 export OPENAI_API_KEY=...                        # or put it in .env
 
 uv run python -m agentic_testing --dry-run       # mutate and triage only, change nothing
@@ -34,7 +35,7 @@ Useful options:
 - `--file-issues` opens a GitHub issue for each possible bug.
 - `--comment-pr N` posts the summary and questions on PR N.
 
-Models: both steps default to `gpt-5.4-mini`. To override, set `AGENTIC_TRIAGE_MODEL` and `AGENTIC_GENERATE_MODEL`, use `--model` and `--triage-model`, or set `triage_model` and `generate_model` in `[tool.agentic_testing]`. Any OpenAI-compatible endpoint works through `OPENAI_BASE_URL`. A startup check stops the run if a model name is wrong.
+Models: both steps default to `gpt-5.4-mini`. To override, set `AGENTIC_TRIAGE_MODEL` and `AGENTIC_GENERATE_MODEL`, use `--model` and `--triage-model`, or set `triage_model` and `generate_model` in `[tool.agentic_testing]`. An alternative endpoint set via `OPENAI_BASE_URL` must support model lookup, strict structured outputs and tool calls. Model lookup checks availability. Requests can still fail if access or credit changes.
 
 ## What a generated test must pass
 
@@ -50,7 +51,7 @@ The LLM calls `try_test`. That tool runs these gates, cheapest first, and return
    - at most `max_test_lines` lines
 2. **Inserts cleanly** (`edit.py`, using `ast`): goes into an existing class, uses a new name, takes `self`.
 3. **Passes on the original code.**
-4. **Fails on the mutant**, which means mutmut reports it killed (`mutmut run <name>`).
+4. **Fails on the mutant.** mutmut must report a kill and the exact pytest node must independently fail inside the mutated copy. A skip, setup error, timeout or process crash fails verification.
 5. **Not flaky:** passes `flaky_runs` more times on the original.
 6. **The whole test file still passes.**
 
@@ -58,10 +59,11 @@ The model keeps the whole conversation, so each new attempt sees what went wrong
 
 ## Safety
 
-- **The source is never written.** mutmut keeps mutants in `mutants/` and switches between them at runtime. The old version copied each mutant over the real source file.
+- **Generated code runs before approval.** Use an isolated, disposable environment. The lint checks and file guard do not sandbox Python. Keep production credentials and devices out of reach. The model receives source snippets, test context and failure output.
+- mutmut keeps mutated source in `mutants/` and switches between variants at runtime. The framework never calls `mutmut apply`.
 - **The test file is snapshotted before each mutant.** It is restored on any failure, including Ctrl-C, unless a test is accepted.
 - **PRs are built in a temporary `git worktree` of `origin/<base>`.** Your checkout is never stashed, switched or committed to.
-- With `--pr`, accepted tests are removed from your working copy after their PRs are opened, unless you pass `--keep-tests`.
+- With `--pr`, accepted tests are removed from your working copy after their PRs are opened, unless you pass `--keep-tests`. If publishing fails, accepted tests stay in the checkout for recovery.
 
 ## Output
 
@@ -71,6 +73,7 @@ Each run writes `.agentic_testing_cache/runs/<id>/`:
 |---|---|
 | `events.jsonl` | Every prompt, answer, tool call and gate result. |
 | `triage.json` | The verdict for each open mutant. |
+| `comment.md` | Summary for a PR or CI job. A diff with no targets writes only this report. |
 | `bug_reports.md` | The "is this intended?" questions. |
 | `accepted_tests.py` | The new tests. |
 | `outcomes.json` | The result of each test-writing attempt. |

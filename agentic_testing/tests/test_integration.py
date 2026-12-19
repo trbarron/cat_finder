@@ -73,6 +73,7 @@ def test_check_candidate_gates(mutated):
         v = verify.check_candidate(cfg, m, "TestToy", GOOD_TEST, guard)
         assert v.accepted, v.message
         assert v.node_id == "test_toy.py::TestToy::test_exactly_18"
+        guard.accept()
 
     assert "test_exactly_18" in cfg.test_path.read_text()
     assert (cfg.root / "toy.py").read_text() == source_before  # the source is never written
@@ -210,3 +211,62 @@ def test_open_test_prs_uses_a_throwaway_worktree(toy_config, toy_project, tmp_pa
                           capture_output=True, text=True).stdout.strip() == branch_before
     worktrees = subprocess.run(["git", "worktree", "list"], cwd=toy_project, capture_output=True, text=True).stdout
     assert len(worktrees.strip().splitlines()) == 1
+
+
+def test_interrupt_at_approval_rolls_back(mutated, fake_llm, tmp_path):
+    cfg = mutated
+    m = _boundary_mutant(cfg)
+    before = cfg.test_path.read_bytes()
+    llm = fake_llm(steps=[("try_test", {"test_class": "TestToy", "test_code": GOOD_TEST})])
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        generator.generate(cfg, llm, triage.TriageResult(m, "write_test", "llm"),
+                           RunLog(tmp_path / "logs"), approve=interrupt)
+    assert cfg.test_path.read_bytes() == before
+
+
+def test_candidate_must_fail_independently(mutated):
+    cfg = mutated
+    m = _boundary_mutant(cfg)
+    # A separate test now kills this mutant. The weak test still passes on it.
+    cfg.test_path.write_text(cfg.test_path.read_text() + "\ndef test_boundary():\n    assert is_adult(18)\n")
+    with verify.FileGuard(cfg.test_path) as guard:
+        verdict = verify.check_candidate(cfg, m, "TestToy", WEAK_TEST, guard)
+        assert not verdict.accepted and "alone" in verdict.message
+
+
+def test_no_llm_ignores_cached_verdicts(mutated, fake_llm):
+    cfg = mutated
+    llm = fake_llm(answers=[_answer("report_bug", question="Unexpected?")] * 50)
+    pipeline.run(cfg, pipeline.Options(dry_run=True, skip_mutation=True), llm)
+    result = pipeline.run(cfg, pipeline.Options(use_llm=False, skip_mutation=True), None)
+    assert result["counts"]["untriaged"] > 0
+    assert result["counts"]["report_bug_triage"] == 0
+    assert "Unexpected?" not in (cfg.cache_dir / "runs" / result["run_id"] / "comment.md").read_text()
+
+
+def test_failed_publication_keeps_accepted_tests(toy_config, fake_llm, monkeypatch):
+    from agentic_testing import github
+
+    cfg = toy_config
+    def answer(prompt):
+        return _answer("write_test" if "age > 18" in prompt else "ignore")
+
+    llm = fake_llm(answers=[answer] * 50, steps=[("try_test", {"test_class": "TestToy", "test_code": GOOD_TEST})])
+    monkeypatch.setattr(github, "open_test_prs", lambda *a: [{"error": "push failed", "url": None}])
+    with pytest.raises(github.GitHubError):
+        pipeline.run(cfg, pipeline.Options(pr="each", final_score=False), llm)
+    assert "test_exactly_18" in cfg.test_path.read_text()
+    history = json.loads((cfg.cache_dir / "history.jsonl").read_text())
+    assert history["score_after"] is None
+
+
+def test_changed_function_without_mutations(toy_config):
+    path = toy_config.root / "toy.py"
+    path.write_text(path.read_text() + "\ndef identity(item):\n    return item\n")
+    result = pipeline.run(toy_config, pipeline.Options(diff_base="main", use_llm=False), None)
+    report = toy_config.cache_dir / "runs" / result["run_id"] / "comment.md"
+    assert "No mutants matched" in report.read_text()

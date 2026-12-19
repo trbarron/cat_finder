@@ -46,7 +46,7 @@ def test_parse_results():
 
 
 def test_mutation_score():
-    assert mutation.mutation_score({"total": 10, "killed": 6, "timeout": 1, "skipped": 0}) == pytest.approx(0.7)
+    assert mutation.mutation_score({"total": 10, "killed": 6, "timeout": 1, "skipped": 0}) == pytest.approx(0.6)
     assert mutation.mutation_score({"total": 0}) is None
 
 
@@ -272,3 +272,87 @@ def test_schema_asks_for_behaviors_before_the_verdict():
     order = list(triage.SCHEMA["properties"])
     assert order.index("better") < order.index("verdict")
     assert order.index("original_behavior") < order.index("better")
+
+
+def test_rule_keeps_first_call_arguments_and_nested_expressions():
+    for expression in ['save("bucket")', 'logger.info(load("key"))', 'raise ValueError(data["key"])']:
+        src = "def f():\n    " + expression
+        changed = src.replace("bucket", "other").replace("key", "other")
+        assert sc.cosmetic_reason(_fn(src), _fn(changed)) is None
+
+
+def test_better_mutant_is_never_ignored():
+    assert triage.consistent_verdict({"verdict": "ignore", "better": "mutant"}) == ("report_bug", "n/a")
+
+
+def test_stats_without_gh(toy_config, monkeypatch):
+    from agentic_testing import reporting
+    monkeypatch.setattr(reporting.shutil, "which", lambda _: None)
+    assert "local history" in reporting.stats_report(toy_config)
+
+
+def test_test_process_environment(monkeypatch):
+    from agentic_testing.config import subprocess_env
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "MUTANT_UNDER_TEST"):
+        monkeypatch.setenv(name, "private")
+        assert name not in subprocess_env()
+
+
+def test_openai_adapter_sends_strict_schema_and_preserves_tool_calls(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import openai
+
+    from agentic_testing import generator
+    from agentic_testing.llm import OpenAILLM
+
+    sdk = MagicMock()
+    monkeypatch.setattr(openai, "OpenAI", lambda **kwargs: sdk)
+    client = OpenAILLM()
+    client.check_models("example", "example")
+    sdk.models.retrieve.assert_called_once_with("example")
+
+    def response(**message):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(**message))],
+            usage=SimpleNamespace(prompt_tokens=8, completion_tokens=3),
+        )
+
+    create = sdk.chat.completions.create
+    function = SimpleNamespace(name="give_up", arguments='{"reason":"equivalent"}')
+    create.side_effect = [
+        response(content='{"verdict":"ignore"}'),
+        response(content=None, tool_calls=[SimpleNamespace(id="one", function=function)]),
+        response(content="retry", tool_calls=[]),
+    ]
+    answer = client.structured(model="example", system="review", user="diff", name="triage", schema=triage.SCHEMA)
+    assert answer["verdict"] == "ignore"
+    assert create.call_args.kwargs["response_format"]["json_schema"]["strict"] is True
+    step = client.tool_step(model="example", messages=[], tools=generator.TOOLS)
+    assert create.call_args.kwargs["parallel_tool_calls"] is False
+    assert step.calls[0].arguments == {"reason": "equivalent"}
+    assert step.message["tool_calls"][0]["id"] == "one"
+    retry = client.tool_step(model="example", messages=[], tools=generator.TOOLS)
+    assert "tool_calls" not in retry.message
+    assert client.usage.to_dict()["example"] == {"calls": 3, "input_tokens": 24, "output_tokens": 9}
+
+
+def test_quota_failure_stops_pending_requests(toy_config, fake_llm, monkeypatch):
+    from agentic_testing.runlog import RunLog
+
+    class QuotaError(Exception):
+        status_code = 429
+
+    def no_credit(prompt):
+        raise QuotaError("no credits remaining")
+
+    cfg = toy_config
+    cfg.triage_workers = 1
+    mutants = [mutation.parse_name(f"toy.x_is_adult__mutmut_{i}") for i in range(10)]
+    monkeypatch.setattr(triage, "rule_triage", lambda *a: None)
+    monkeypatch.setattr(triage, "build_prompt", lambda *a: "prompt")
+    llm = fake_llm(answers=[no_credit] * len(mutants))
+    with pytest.raises(SystemExit, match="no credits remaining"):
+        triage.triage_all(cfg, llm, mutants, RunLog(cfg.cache_dir))
+    assert len(llm.structured_calls) == 1

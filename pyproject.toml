@@ -30,6 +30,7 @@ norecursedirs = ["mutants", ".agentic_testing_cache", ".claude"]
 
 [tool.mutmut]
 source_paths = ["cat_finder.py"]
+on_dependency_change = "rerun"
 pytest_add_cli_args_test_selection = ["test_cat_finder.py"]
 # Output-only statements: a mutant here changes what gets printed, never what
 # the program does. Skipping them at generation time is cheaper than asking an

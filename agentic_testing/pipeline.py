@@ -75,6 +75,14 @@ def run(cfg: Config, opts: Options, llm: LLM | None, approve: Approver | None = 
         raise SystemExit("The test suite fails before any change. Fix it first.")
     print("OK")
 
+    def empty_diff(message: str) -> dict:
+        print(message)
+        body = f"### Mutation testing of this change\n\n{message}\n"
+        log.write("comment.md", body)
+        if opts.comment_pr:
+            github.comment_on_pr(cfg, opts.comment_pr, body)
+        return {"run_id": log.run_id, "counts": {}, "dir": str(log.dir)}
+
     changed = None
     patterns: list[str] = []
     if opts.diff_base:
@@ -82,16 +90,20 @@ def run(cfg: Config, opts: Options, llm: LLM | None, approve: Approver | None = 
         patterns = [mutation.function_pattern(sc.guess_module(f), q) for f, qs in changed.items() for q in sorted(qs)]
         print(f"Changed since {opts.diff_base}: " + (", ".join(f"{f}:{q}" for f, qs in changed.items() for q in sorted(qs)) or "nothing"))
         if not patterns:
-            print("No changed functions in the source paths. Nothing to do.")
-            return {"run_id": log.run_id, "counts": {}}
+            return empty_diff("No configured functions changed.")
 
     before = None
     if not opts.skip_mutation:
         _section("Mutation: mutmut run" + (f" ({len(patterns)} function(s))" if patterns else ""))
-        mutation.run(cfg, patterns or None, max_children=opts.max_children, log_path=log.mutmut_log)
+        try:
+            mutation.run(cfg, patterns or None, max_children=opts.max_children, log_path=log.mutmut_log)
+        except mutation.NoMatchingMutants:
+            return empty_diff("No mutants matched the changed functions. Check exclusions and module paths.")
     if mode == "full":
         before = mutation.cicd_stats(cfg)
-        print(f"Score: {reporting.mutation_score(before):.1%} — {before['killed']} killed, "
+        score = reporting.mutation_score(before)
+        label = "n/a" if score is None else f"{score:.1%}"
+        print(f"Score: {label} — {before['killed']} killed, "
               f"{before['survived']} survived, {before['no_tests']} with no tests, of {before['total']}")
 
     mutants = collect_open_mutants(cfg, opts, changed)
@@ -103,7 +115,7 @@ def run(cfg: Config, opts: Options, llm: LLM | None, approve: Approver | None = 
 
     outcomes: list[Outcome] = []
     already_killed = 0
-    snapshot = cfg.test_path.read_text()
+    snapshot = cfg.test_path.read_bytes()
     queue = [t for t in triaged if t.verdict == "write_test"]
 
     if not opts.dry_run and opts.use_llm and queue:
@@ -144,7 +156,7 @@ def run(cfg: Config, opts: Options, llm: LLM | None, approve: Approver | None = 
     log.write_json("outcomes.json", [o.to_dict() for o in outcomes])
 
     accepted = [o for o in outcomes if o.status == "accepted"]
-    after = before
+    after = None if accepted else before
     if mode == "full" and opts.final_score and accepted:
         # Measured before any PR step puts the test file back.
         _section("Final score")
@@ -156,16 +168,16 @@ def run(cfg: Config, opts: Options, llm: LLM | None, approve: Approver | None = 
     if opts.pr != "none" and accepted:
         _section(f"Pull requests ({opts.pr})")
         prs = github.open_test_prs(cfg, outcomes, by_name, opts.pr, log.run_id)
-        if not opts.keep_tests:
-            # The tests now live in their PRs; leave this checkout as it was.
-            cfg.test_path.write_text(snapshot)
+        published = {m for pr in prs if pr.get("url") for m in pr["mutants"]}
+        if not opts.keep_tests and all(o.mutant in published for o in accepted):
+            cfg.test_path.write_bytes(snapshot)
+        elif any(o.mutant not in published for o in accepted):
+            print(f"Some PRs failed. All accepted tests remain in {cfg.test_file}.")
     if opts.file_issues and reports:
         _section("Issues")
         issues = github.file_issues(cfg, reports)
-    if opts.comment_pr:
-        body = reporting.diff_comment(cfg, opts.diff_base, triaged, outcomes, reports, prs)
-        url = github.comment_on_pr(cfg, opts.comment_pr, body)
-        print(f"Commented on PR {opts.comment_pr}: {url or 'failed'}")
+    body = reporting.diff_comment(cfg, opts.diff_base, triaged, outcomes, reports, prs)
+    log.write("comment.md", body)
 
     usage = llm.usage.to_dict() if llm is not None and hasattr(llm, "usage") else {}
     c = reporting.counts(triaged, outcomes, already_killed)
@@ -177,4 +189,9 @@ def run(cfg: Config, opts: Options, llm: LLM | None, approve: Approver | None = 
     print(f"\nPossible bugs: {log.dir / 'bug_reports.md'}")
     if accepted and opts.pr == "none":
         print(f"{len(accepted)} new test(s) are in {cfg.test_file}. Review them with git diff.")
+    if opts.comment_pr:
+        url = github.comment_on_pr(cfg, opts.comment_pr, body)
+        print(f"Commented on PR {opts.comment_pr}: {url}")
+    if any(r.get("error") for r in prs + issues):
+        raise github.GitHubError(f"Some GitHub requests failed. See {log.dir} and the run history.")
     return {"run_id": log.run_id, "counts": c, "prs": prs, "issues": issues, "dir": str(log.dir)}

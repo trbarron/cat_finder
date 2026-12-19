@@ -14,7 +14,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import Config
+from .config import Config, subprocess_env
 
 # cat_finder.x_get_label__mutmut_3
 # cat_finder.xǁTimestampedStreamǁwrite__mutmut_5
@@ -23,12 +23,16 @@ _NAME_RE = re.compile(
 )
 
 # Statuses that mean "the test suite noticed the mutant".
-KILLED_STATUSES = {"killed", "timeout", "caught by type check", "segfault"}
+KILLED_STATUSES = {"killed"}
 # Statuses the loop works on.
 OPEN_STATUSES = {"survived", "no tests"}
 
 
 class MutmutError(RuntimeError):
+    pass
+
+
+class NoMatchingMutants(MutmutError):
     pass
 
 
@@ -118,6 +122,7 @@ def _mutmut(cfg: Config, *args: str, timeout: int = 1800) -> subprocess.Complete
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=subprocess_env(),
     )
 
 
@@ -134,6 +139,8 @@ def run(cfg: Config, names: list[str] | None = None, max_children: int | None = 
         with log_path.open("a") as f:
             f.write(f"$ mutmut {' '.join(args)}\n{output}\n")
     if proc.returncode != 0:
+        if names and "AssertionError: Filtered for specific mutants, but nothing matches" in output:
+            raise NoMatchingMutants("No matching mutants for the selected functions.")
         tail = "\n".join(output.replace("\r", "\n").splitlines()[-30:])
         raise MutmutError(f"mutmut {' '.join(args[:2])} failed (exit {proc.returncode}):\n{tail}")
 
@@ -159,7 +166,16 @@ def results(cfg: Config) -> dict[str, str]:
 
 def show(cfg: Config, name: str) -> str:
     """The mutant's diff. Line numbers in it count from the function's ``def``."""
+    # mutmut 3.10's own indexed reader avoids starting Python for each survivor.
+    # It resolves paths against cwd, so keep the CLI for calls from subfolders.
+    if Path.cwd().resolve() == cfg.root.resolve():
+        from mutmut.mutation.diff_apply import get_diff_for_mutant
+
+        source = module_to_path(cfg, parse_name(name).module)
+        return get_diff_for_mutant(name, path=source).strip()
     proc = _mutmut(cfg, "show", name, timeout=120)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise MutmutError(f"mutmut show {name} failed: {proc.stderr[-1000:]}")
     lines = [line for line in proc.stdout.splitlines() if not line.startswith("# ")]
     return "\n".join(lines).strip()
 
@@ -179,7 +195,7 @@ def covering_tests(cfg: Config) -> dict[str, list[str]]:
     if not path.exists():
         return {}
     data = json.loads(path.read_text())
-    return {k: list(v) for k, v in (data.get("tests_by_mangled_function_name") or {}).items()}
+    return {k: sorted(v) for k, v in (data.get("tests_by_mangled_function_name") or {}).items()}
 
 
 def cicd_stats(cfg: Config) -> dict:
@@ -196,8 +212,7 @@ def mutation_score(stats: dict) -> float | None:
     total = stats.get("total", 0) - stats.get("skipped", 0)
     if total <= 0:
         return None
-    noticed = sum(stats.get(k, 0) for k in ("killed", "timeout", "segfault", "caught_by_type_check"))
-    return noticed / total
+    return stats.get("killed", 0) / total
 
 
 def status_of(cfg: Config, name: str) -> str:

@@ -121,21 +121,25 @@ def _call_name(call: ast.Call) -> tuple[str | None, str | None]:
 
 
 def _is_cosmetic_context(node: ast.AST, parents: tuple) -> bool:
-    for i, parent in enumerate(parents):
-        if isinstance(parent, ast.Raise):
-            return True
-        if isinstance(parent, ast.Call):
-            owner, name = _call_name(parent)
-            if owner is None and name in _COSMETIC_CALLS:
-                return True
-            if owner in _COSMETIC_OWNERS and (owner != "sys" or name == "exit"):
-                return True
-        # A docstring: the first statement of a def, a bare string expression.
-        if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and i + 1 < len(parents):
-            nxt = parents[i + 1]
-            if isinstance(nxt, ast.Expr) and parent.body and parent.body[0] is nxt:
-                return True
-    return False
+    # Only direct message text qualifies. A nested call or a key inside an
+    # f-string can change which code runs or raise an exception.
+    if parents and isinstance(parents[-1], ast.JoinedStr):
+        node, parents = parents[-1], parents[:-1]
+    if not parents:
+        return False
+    parent = parents[-1]
+    if isinstance(parent, ast.Expr) and len(parents) >= 2:
+        fn = parents[-2]
+        return (isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and fn.body[0] is parent and isinstance(node, ast.Constant))
+    if not isinstance(parent, ast.Call) or not parent.args or parent.args[0] is not node:
+        return False
+    owner, name = _call_name(parent)
+    if isinstance(parent.func, ast.Name) and name in _COSMETIC_CALLS:
+        return True
+    if owner in _COSMETIC_OWNERS and name in {"debug", "info", "warning", "warn", "error", "exception", "critical", "exit"}:
+        return True
+    return len(parents) >= 2 and isinstance(parents[-2], ast.Raise) and parents[-2].exc is parent
 
 
 def cosmetic_reason(orig_fn: FunctionNode, mut_fn: FunctionNode) -> str | None:

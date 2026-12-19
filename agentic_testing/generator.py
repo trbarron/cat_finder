@@ -190,9 +190,10 @@ def generate(
                 outcome = Outcome("accepted", mutant.name, attempts, test_class, test_code,
                                   args.get("explanation", ""), last.node_id, last.checks)
                 if approve and not approve(triaged, test_class, test_code, last):
-                    guard.accepted = False  # the guard puts the file back on exit
                     outcome.status = "rejected"
                     outcome.reason = "rejected by reviewer"
+                else:
+                    guard.accept()
                 return outcome
 
             left = cfg.max_attempts - attempts

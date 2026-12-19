@@ -11,6 +11,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import threading
 from dataclasses import asdict, dataclass, field
 
 from . import source_context as sc
@@ -57,7 +58,7 @@ SCHEMA = strict_schema({
 
 SYSTEM = """You review mutation-testing results. A mutant is one small change to the code. \
 "Survived" means the whole test suite still passed with the change applied; "no tests" means no \
-test even runs the changed line.
+test was associated with the changed function.
 
 First describe an input where the two differ and what each does. Then say which behavior is \
 better. Then choose the verdict, which must follow from "better":
@@ -179,7 +180,7 @@ def consistent_verdict(answer: dict) -> tuple[str, str]:
     verdict, kind, better = answer["verdict"], answer.get("ignore_kind", "n/a"), answer.get("better", "")
     if better == "original" and verdict == "report_bug":
         return "write_test", "n/a"
-    if better == "mutant" and verdict == "write_test":
+    if better == "mutant":
         return "report_bug", "n/a"
     if better == "same" and verdict != "ignore":
         return "ignore", "equivalent"
@@ -203,7 +204,7 @@ def triage_all(
     """Rules first, then the cache, then the LLM. With ``use_llm=False`` (CI without
     an API key) whatever the rules cannot decide is returned as ``untriaged``."""
     test_source = cfg.test_path.read_text()
-    cache = TriageCache(cfg)
+    cache = TriageCache(cfg) if use_llm else None
     results: dict[str, TriageResult] = {}
     pending = []
 
@@ -212,6 +213,9 @@ def triage_all(
         if ruled:
             results[mutant.name] = ruled
             log.event("triage", mutant=mutant.name, source="rule", verdict=ruled.verdict, reason=ruled.reason)
+            continue
+        if cache is None:
+            results[mutant.name] = TriageResult(mutant, "untriaged", "none", reason="no LLM in this run")
             continue
         prompt = build_prompt(cfg, mutant, test_source)
         key = _cache_key(cfg, mutant, prompt)
@@ -222,17 +226,27 @@ def triage_all(
         else:
             pending.append((mutant, prompt, key))
 
-    if pending and not use_llm:
-        for mutant, _, _ in pending:
-            results[mutant.name] = TriageResult(mutant, "untriaged", "none", reason="no LLM in this run")
-        pending = []
+    if cache is None:
+        return [results[m.name] for m in mutants]
     if pending and llm is None:
         raise SystemExit("Triage needs an LLM: set OPENAI_API_KEY, or pass --no-llm.")
 
+    stopped = threading.Event()
+
     def ask(item):
         mutant, prompt, key = item
+        if stopped.is_set():
+            raise RuntimeError("Skipped after a provider authentication or quota error")
         log.event("triage_request", mutant=mutant.name, model=cfg.triage_model, prompt=prompt)
-        answer = llm.structured(model=cfg.triage_model, system=SYSTEM, user=prompt, name="triage", schema=SCHEMA)
+        try:
+            answer = llm.structured(model=cfg.triage_model, system=SYSTEM, user=prompt, name="triage", schema=SCHEMA)
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            if status in {401, 403, 404} or (status == 429 and any(
+                word in str(exc).lower() for word in ("credit", "insufficient_quota")
+            )):
+                stopped.set()
+            raise
         return mutant, key, answer
 
     if pending:
@@ -254,5 +268,6 @@ def triage_all(
     cache.save()
     errors = [r for r in results.values() if r.verdict == "error"]
     if pending and len(errors) == len(pending):
-        raise SystemExit(f"Every triage call failed. First error: {errors[0].reason}")
+        cause = next((e.reason for e in errors if "Skipped after" not in e.reason), errors[0].reason)
+        raise SystemExit(f"Every triage call failed. First error: {cause}")
     return [results[m.name] for m in mutants]

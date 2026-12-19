@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from datetime import datetime
 
@@ -108,6 +109,7 @@ def summary_text(run_id: str, mode: str, before: dict | None, after: dict | None
         f"  Bugs found while writing tests: {c['generate_report_bug']}",
         f"  Gave up:               {c['generate_gave_up']}",
         f"  Rejected by you:       {c['generate_rejected']}",
+        f"  Generation errors:     {c['generate_error']}",
     ]
     for model, u in usage.items():
         lines.append(f"  {model}: {u['calls']} calls, {u['input_tokens']:,} input / {u['output_tokens']:,} output tokens")
@@ -160,6 +162,8 @@ def stats_report(cfg: Config) -> str:
     if not rows:
         out.append("(no runs yet)")
 
+    if not shutil.which("gh"):
+        return "\n".join(out + ["\n(gh not installed: showing local history only)"])
     proc = subprocess.run(
         ["gh", "pr", "list", "--label", cfg.pr_label, "--state", "all", "--limit", "500", "--json", "state"],
         cwd=cfg.root, capture_output=True, text=True,
@@ -181,8 +185,9 @@ def diff_comment(cfg: Config, base: str | None, triaged: list[TriageResult], out
     functions = sorted({f"`{t.mutant.qualname}`" for t in triaged})
     accepted = [o for o in outcomes if o.status == "accepted"]
     lines = ["### Mutation testing of this change", ""]
+    scope = f"Changed functions since `{base}`" if base else "Full mutation run"
     lines.append(
-        f"Mutated the functions this branch changes since `{base}`"
+        scope
         + (f" ({', '.join(functions)})" if functions else "")
         + f": {len(triaged)} mutant(s) got past the existing tests."
     )

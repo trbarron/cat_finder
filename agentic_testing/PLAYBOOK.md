@@ -1,12 +1,8 @@
-# Playbook: harden a repository with mutation testing
+# How to harden a Python repository with mutation testing
 
-This playbook takes a repository from "has some tests" to "the tests catch the bugs that matter". You can repeat it on any Python repo. The method also works in other languages (see step 10).
+Start with a passing suite. A mutation tool makes small changes to production code and checks whether the tests detect each one. For each survivor, decide whether the change is equivalent, the suite needs a test, or the original code may be wrong. The first three steps and PR checks work without a model or API key.
 
-The idea in one paragraph: mutation testing makes small changes to your code and reruns the tests. Each change that the tests don't notice ("an open mutant") shows a gap. Some gaps don't matter. Some need a test. A few mean the *code* is wrong, because the change is an improvement. The steps below find the gaps, sort them into those three groups, write the tests with an LLM under strict checks, and turn the third group into questions for a person.
-
-Plan on about an hour for a small repo the first time. Most of that is reading results.
-
----
+Use a development checkout on macOS or Linux with Python 3.12 and uv. The example below uses a package in `src/mypkg/` and pytest tests in `tests/`. Change those paths to match your project. Keep the runtime environment separate from the testing tools.
 
 ## Step 0. Check that the repo is ready
 
@@ -20,22 +16,33 @@ Check each item:
 
 ## Step 1. Install
 
-1. Copy the `agentic_testing/` folder into the root of the target repository. The `hints/` file is specific to cat_finder: remove it, or replace it in step 5.
+1. From the target repository, copy the tracked package files from the checkout containing the rebuilt framework. Use a clean branch and check for an existing directory with the same name first.
+
+   ```bash
+   git -C /path/to/rebuilt-checkout archive HEAD agentic_testing | tar -xf -
+   ```
+
+   Replace or remove the cat_finder hints in step 5. Keep the framework tests so you can verify the port. If the project has no `pyproject.toml`, run `uv init --bare --python 3.12` first.
 2. Add the dependencies:
 
    ```bash
-   uv add --group agentic "mutmut==3.10.0" openai python-dotenv
-   uv add --group dev pytest   # if it is not there yet
+   uv add --group dev "mutmut==3.10.0" "openai>=2" python-dotenv pytest
    ```
 
-   Pin mutmut. Its result format and options have changed between versions.
-3. Add the configuration to `pyproject.toml`:
+   Pin mutmut because the wrapper uses its indexed diff reader and its result format. Use the default dev group here. If you prefer a separate group, include it in `tool.uv.default-groups` as cat_finder does. Commit the updated lockfile.
+3. Merge the following settings into `pyproject.toml`. Preserve existing pytest settings and avoid duplicate TOML tables. For a flat layout, omit `pythonpath` and use the module filename in `source_paths`.
 
    ```toml
+   [tool.pytest.ini_options]
+   pythonpath = ["src"]
+   testpaths = ["tests", "agentic_testing/tests"]
+   norecursedirs = ["mutants", ".agentic_testing_cache"]
+
    [tool.mutmut]
+   on_dependency_change = "rerun"
    source_paths = ["src/mypkg"]                          # what to mutate
    pytest_add_cli_args_test_selection = ["tests/"]       # which tests to run
-   # Lines that only produce output. Mutating them creates noise, not findings.
+   # Optional. Check that these calls have no side effects and their text is not part of the contract.
    do_not_mutate_patterns = ['^\s*print\(', '^\s*(logger|logging|log)\.\w+\(']
 
    [tool.agentic_testing]
@@ -57,6 +64,8 @@ Check each item:
    mutants/
    .agentic_testing_cache/
    .venv/
+   .env
+   __pycache__/
    ```
 
 5. Confirm that the package's own tests pass in the new repo: `uv run pytest agentic_testing/tests`. They use a scripted fake LLM and need no API key.
@@ -64,11 +73,15 @@ Check each item:
 ## Step 2. Measure the baseline
 
 ```bash
-uv run mutmut run
+uv sync --locked
+uv run --locked pytest -q
+uv run --locked python -m agentic_testing --no-llm
 uv run mutmut export-cicd-stats && cat mutants/mutmut-cicd-stats.json
 ```
 
-Write down the score: killed ÷ total.
+Record the commit, mutmut version, exclusions and counts. The score is killed ÷ (total − skipped). Untested mutants, timeouts and crashes earn no credit. Compare full runs with the same settings. Refactors can change the denominator. Use `uv run python -m agentic_testing stats` for local history.
+
+For a small check of the setup, try a function that returns `age >= 18` with tests for ages 5 and 30. Both `age > 18` and `age >= 19` should survive. Add a test that accepts age 18. Repeat the full run and verify both mutants are killed. Use a scratch module or a similar real boundary in your code.
 
 Then look at where the open mutants cluster:
 
@@ -91,11 +104,15 @@ Each mutant that can't matter costs an LLM call. Remove that noise at the source
 - `disable_mutation_types`: turns off whole mutation types (for example `["string.lower", "string.upper"]`). `mutmut run` lists the available types if you give a wrong one.
 - `do_not_mutate = ["src/mypkg/generated/*"]` skips whole files.
 
-The built-in rule triage already ignores mutants that change only message or docstring text. That covers print, logging, warnings, `sys.exit` and `raise` messages.
+The built-in rule recognizes changes to direct message literals and docstrings. Review these decisions if exception text or log output is a public contract.
 
 ## Step 4. Decide the model and the budget
 
-The defaults are cheap, small models for both steps. In a first run on cat_finder, the small model sometimes chose a verdict that contradicted its own analysis. The schema now asks which behavior is *better* before it asks for the verdict, and the code makes the verdict agree. If you still see wrong `ignore` verdicts on real bugs, set `triage_model` to a stronger model. Triage is the cheaper step to upgrade.
+The optional model stages send source extracts, test examples, hints and failure output to the configured provider. Only use them with code you may share. Keep the local cache private. Generated Python runs during verification, before you approve keeping it. Use a disposable environment with no production credentials, no access to hardware and restricted network access. The file guard restores the test file only. It cannot undo arbitrary side effects.
+
+Set `OPENAI_API_KEY` in the environment for model runs. Use an endpoint supporting model lookup, strict JSON schemas and tool calls. Start with `--dry-run --limit 1`, check usage and set a provider budget. The limit bounds the number of open mutants, not the total number of requests.
+
+Both stages default to `gpt-5.4-mini`. In a first run on cat_finder, the small model sometimes chose a verdict that contradicted its own analysis. The schema now asks which behavior is *better* before it asks for the verdict, and the code makes the verdict agree. If you still see wrong `ignore` verdicts on real bugs, set `triage_model` to a stronger model. Triage is the cheaper step to upgrade.
 
 Token use per model is printed at the end of each run and saved in the history. Triage answers are cached by content, so only new or changed mutants cost tokens on later runs.
 
@@ -157,13 +174,15 @@ Close any PR that fails these checks. The `stats` command counts merged versus c
 
 ## Step 10. Keep it running
 
-- **On every PR:** copy `.github/workflows/tests.yml`. It runs the suite, then mutates *only the functions the PR changed* and comments with the mutants that still get through. With `--no-llm`, the CI step needs no API key. If you add an `OPENAI_API_KEY` secret and drop `--no-llm`, the comment also includes triage and the "is this intended?" questions.
-- **Now and then (weekly, or before a release):** do a full run with `--auto --pr batch`. Then run `uv run python -m agentic_testing stats` to see the score trend and the PR acceptance rate.
-- **Score goal:** don't aim for 100%. Aim for no open `write_test` mutants in code that matters, and no unanswered questions.
+Run `uv run python -m agentic_testing --no-llm --diff-base origin/main` locally after fetching the base branch. This compares tracked files to the merge base, including working tree edits. It selects whole changed functions and methods. A change to module constants or tests alone needs a full run.
+
+Copy `.github/workflows/tests.yml` and adjust the push branch. CI tests the suite and writes the changed-function report to the job summary. A separate job updates a marked bot comment for eligible same-repository PRs. Forks and Dependabot get the job summary. Keep credentials and generated code out of PR jobs. Run model-backed triage on trusted revisions separately. To post reviewed questions, use `--dry-run --comment-pr N` with the same diff base. Each explicit CLI request posts a new comment.
+
+Before releases, repeat a full run. Review any new gaps, compare counts, and record the reasoning for surviving equivalents. Look at merged versus closed test PRs with `stats`. A useful stopping point is when each material behavior is tested and each possible bug has a decision.
 
 ## Other languages
 
-The method carries over: three-way triage, the gates, questions for mutants that are better than the code, and diff-scoped runs. The tool wrapper (`mutation.py`) doesn't. Replace mutmut with the mutation tool for your language and keep the rest of the design:
+The method carries over: three-way triage, the gates, questions for mutants that are better than the code, and diff-scoped runs. The implementation relies on Python ASTs, pytest and mutmut. Port the source mapping, insertion, lint, test execution and reporting adapters to the target language. Possible runners include the following.
 
 | Language | Mutation tool |
 |---|---|
@@ -185,7 +204,7 @@ You need four things from the tool:
 
 | Symptom | Cause and fix |
 |---|---|
-| "Model ... cannot be used", or every triage call fails | The model is retired or misspelled. Set `AGENTIC_TRIAGE_MODEL` and `AGENTIC_GENERATE_MODEL`. |
+| "Model ... cannot be used", or every triage call fails | Check the provider error, model access and available credit. To switch models, set `AGENTIC_TRIAGE_MODEL` and `AGENTIC_GENERATE_MODEL`. |
 | `RateLimitError ... no credits remaining` | The API account is out of credit. |
 | "The test suite fails before any change" | Fix the suite first. mutmut also refuses to run on a failing suite. |
 | mutmut: "forced fail check" or "clean run" errors | The tests fail inside `mutants/`, usually because of a file mutmut didn't copy. Add it to `also_copy`. |
@@ -194,13 +213,8 @@ You need four things from the tool:
 | Generated tests keep failing at `mutant` | The triage's distinguishing input is wrong, or the mutant is equivalent. Look at the attempts in `events.jsonl`. |
 | Diff mode finds no mutants | `guess_module` maps `src/pkg/mod.py` to `pkg.mod`. If mutmut names modules differently in your layout, run without `--diff-base` and use `--only`. |
 
-## Why it is built this way
+## Why triage comes before test generation
 
-- **Three outcomes, not two.** The first version only asked "test or skip". In its last run it "killed" a mutant by asserting that the original code raises `IndexError` on empty camera output. The mutant was the better behavior, so that test would have locked a crash in.
-- **Gates, not trust.** A test counts only if it passes on the original, fails on the mutant, passes again (it isn't flaky), keeps the suite green and passes lint. Meta's ACH used the same kind of assured filtering.
-- **The test runner is the oracle, inside the conversation.** The model calls `try_test` and reads the real pytest output. Separate one-shot "fixer" prompts lost that context.
-- **Context comes from the code.** Function source, real line numbers, covering tests and fixtures are all read with `ast` at run time. The first version hard-coded function signatures into its prompts, and they went out of date within months.
-- **Never write the source, and always restore the test file.** mutmut 3 keeps mutants out of your files. Every test-file change is snapshotted and restored unless a test is accepted.
-- **Ask people questions, not for code review.** For findings that may be bugs, Meta's JiT catching work found that engineers answer a one-line "is this intended?" faster than they read test code.
+An earlier cat_finder run proposed asserting that empty camera output raises `IndexError`. The mutant preserved the previous detections. A test for the crash would have prevented that potential fix. Treat cases like this as questions for a maintainer. Only encode the behavior once the contract is clear.
 
-Sources: [Mutation-Guided LLM-based Test Generation at Meta (ACH)](https://arxiv.org/abs/2501.12862), [Just-in-Time Catching Test Generation at Meta](https://arxiv.org/abs/2601.22832), [mutmut changelog](https://github.com/boxed/mutmut/blob/main/HISTORY.rst).
+The approach draws on [mutation-guided test generation at Meta](https://arxiv.org/abs/2501.12862) and [just-in-time catching tests](https://arxiv.org/abs/2601.22832). Check the [mutmut release history](https://github.com/boxed/mutmut/blob/main/HISTORY.rst) and rerun the framework integration suite before updating the pin.
