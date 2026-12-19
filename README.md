@@ -89,6 +89,18 @@ The script will:
 
 Stop with `Ctrl+C`.
 
+## Testing
+
+You don't need the Pi to run the tests: they replace the camera and GPIO libraries with mocks. Run them on a laptop or in CI.
+
+```bash
+uv sync                 # Python 3.12 dev environment (pytest, numpy, boto3, mutmut, ...)
+uv run pytest -q        # unit tests
+uv run mutmut run       # mutation testing: which bugs would the tests miss?
+```
+
+`agentic_testing/` triages the surviving mutants and writes the missing tests with an LLM. See [agentic_testing/README.md](agentic_testing/README.md). To use it on another repository, follow [agentic_testing/PLAYBOOK.md](agentic_testing/PLAYBOOK.md). On every pull request, CI runs the tests and mutation-tests the changed functions.
+
 ## AWS Backend
 
 Detections land in two DynamoDB tables (`catData` for detection entries,
