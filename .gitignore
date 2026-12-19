@@ -12,7 +12,8 @@ mutation_testing/*.json
 mutation_testing/*survived*.md
 .pytest_cache/
 
-# Agentic testing
+# Mutation testing
+.mutation_agent_cache/
 agentic_testing/venv/
 agentic_testing/.agentic_testing_cache/
 .agentic_testing_cache/

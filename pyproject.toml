@@ -14,19 +14,18 @@ dev = [
     "numpy>=1.26",
     "boto3>=1.34",
     "python-dotenv>=1.0",
-]
-agentic = [
-    "mutmut==3.10.0",
-    "openai>=2.0",
+    "mutation-agent",
 ]
 
 [tool.uv]
 package = false
-default-groups = ["dev", "agentic"]
+
+[tool.uv.sources]
+mutation-agent = { git = "https://github.com/trbarron/mutation-agent.git", rev = "ebfbfe53f0a99f51d6aa790b31b1332433893c2d" }
 
 [tool.pytest.ini_options]
-testpaths = ["test_cat_finder.py", "agentic_testing/tests"]
-norecursedirs = ["mutants", ".agentic_testing_cache", ".claude"]
+testpaths = ["test_cat_finder.py"]
+norecursedirs = ["mutants", ".mutation_agent_cache", ".agentic_testing_cache", ".claude"]
 
 [tool.mutmut]
 source_paths = ["cat_finder.py"]
@@ -37,10 +36,7 @@ pytest_add_cli_args_test_selection = ["test_cat_finder.py"]
 # LLM to triage hundreds of string mutants.
 do_not_mutate_patterns = ['^\s*print\(', '^\s*(logger|logging)\.\w+\(']
 
-[tool.agentic_testing]
-# Everything the agentic loop needs to know about this repo. See
-# agentic_testing/PLAYBOOK.md for what each key does.
-source_paths = ["cat_finder.py"]
+[tool.mutation_agent]
 test_file = "test_cat_finder.py"
 base_branch = "dev"
 hints_file = "agentic_testing/hints/cat_finder.md"

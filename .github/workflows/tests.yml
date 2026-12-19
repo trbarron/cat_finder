@@ -28,8 +28,8 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          uv run --locked python -m agentic_testing --diff-base "$BASE_SHA" --no-llm
-          report=(.agentic_testing_cache/runs/*/comment.md)
+          uv run --locked mutation-agent --diff-base "$BASE_SHA" --no-llm
+          report=(.mutation_agent_cache/runs/*/comment.md)
           cat "${report[-1]}" >> "$GITHUB_STEP_SUMMARY"
           echo "report=$(base64 -w0 < "${report[-1]}")" >> "$GITHUB_OUTPUT"
 

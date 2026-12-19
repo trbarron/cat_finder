@@ -1,7 +1,6 @@
-"""``python -m agentic_testing``"""
+"""Keep existing python -m agentic_testing commands working."""
 
-import sys
+from mutation_agent.cli import main
 
-from .cli import main
-
-sys.exit(main())
+if __name__ == "__main__":
+    raise SystemExit(main())
