@@ -241,7 +241,15 @@ REQUIRED_ENV_VARS = [
     'S3_BUCKET_NAME',
 ]
 
-def main():
+DARKNESS_THRESHOLD = 69  # midpoint between lights on and off in the room
+BUTTON_PIN = 17
+MODEL_PATH = "./network.rpk"
+LABELS_PATH = "./labels.txt"
+CYCLE_SECONDS = 41
+
+
+def setup_output_streams():
+    """Line-buffer stdout/stderr and prefix every line with the time."""
     # Redirected to a file, Python block-buffers stdout: that delayed the log by
     # ~9 minutes and made a healthy run look hung to the watchdog.
     if hasattr(sys.stdout, "reconfigure"):  # a captured StringIO has none
@@ -250,43 +258,48 @@ def main():
     sys.stdout = TimestampedStream(sys.stdout)
     sys.stderr = TimestampedStream(sys.stderr)
 
+
+def load_settings():
+    """Read .env and return the required settings, or exit naming the missing ones."""
     load_dotenv()
 
     missing = [var for var in REQUIRED_ENV_VARS if not os.getenv(var)]
     if missing:
         sys.exit(f"Missing required environment variables: {', '.join(missing)}")
 
-    s3_bucket = os.getenv('S3_BUCKET_NAME')
+    return {var: os.getenv(var) for var in REQUIRED_ENV_VARS}
 
-    DARKNESS_THRESHOLD = 69 # midpoint between lights on and off in the room
 
-    dynamodb = boto3.resource('dynamodb',
-        aws_access_key_id=os.getenv('AWS_ACCESS_KEY_ID'),
-        aws_secret_access_key=os.getenv('AWS_SECRET_ACCESS_KEY'),
-        region_name=os.getenv('AWS_REGION'),
-        config=AWS_CONFIG
+def create_aws_clients(settings):
+    """Return (data_table, url_table, s3_client)."""
+    credentials = dict(
+        aws_access_key_id=settings['AWS_ACCESS_KEY_ID'],
+        aws_secret_access_key=settings['AWS_SECRET_ACCESS_KEY'],
+        region_name=settings['AWS_REGION'],
+        config=AWS_CONFIG,
     )
-    data_table = dynamodb.Table(os.getenv('DYNAMODB_DATA_TABLE_NAME'))
-    url_table = dynamodb.Table(os.getenv('DYNAMODB_URL_TABLE_NAME'))
-    
-    s3_client = boto3.client('s3',
-        aws_access_key_id=os.getenv('AWS_ACCESS_KEY_ID'),
-        aws_secret_access_key=os.getenv('AWS_SECRET_ACCESS_KEY'),
-        region_name=os.getenv('AWS_REGION'),
-        config=AWS_CONFIG
-    )
-    
+    dynamodb = boto3.resource('dynamodb', **credentials)
+    data_table = dynamodb.Table(settings['DYNAMODB_DATA_TABLE_NAME'])
+    url_table = dynamodb.Table(settings['DYNAMODB_URL_TABLE_NAME'])
+    s3_client = boto3.client('s3', **credentials)
+    return data_table, url_table, s3_client
+
+
+def connect_gpio(button_pin=BUTTON_PIN):
+    """Connect to the pigpio daemon and set the button pin up as a pulled-up input."""
     pi = pigpio.pi()
     if not pi.connected:
         exit("Failed to connect to pigpio daemon")
-    
-    BUTTON_PIN = 17
-    pi.set_mode(BUTTON_PIN, pigpio.INPUT)
-    pi.set_pull_up_down(BUTTON_PIN, pigpio.PUD_UP)
-    
-    model_path = "./network.rpk"
+
+    pi.set_mode(button_pin, pigpio.INPUT)
+    pi.set_pull_up_down(button_pin, pigpio.PUD_UP)
+    return pi
+
+
+def load_model(model_path=MODEL_PATH, labels_path=LABELS_PATH):
+    """Load the classification network. Return (imx500, intrinsics, labels)."""
     imx500 = IMX500(model_path)
-    
+
     intrinsics = imx500.network_intrinsics
     if not intrinsics:
         intrinsics = NetworkIntrinsics()
@@ -294,50 +307,88 @@ def main():
     elif intrinsics.task != "classification":
         print("Network is not a classification task")
         exit()
-    
+
     labels = intrinsics.labels
     if labels is None:
-        with open("./labels.txt", "r") as f:
+        with open(labels_path, "r") as f:
             labels = f.read().splitlines()
     intrinsics.update_with_defaults()
-    
+    return imx500, intrinsics, labels
+
+
+def create_camera(imx500, intrinsics):
+    """Return (picam2, config) for the camera the network runs on."""
     picam2 = Picamera2(imx500.camera_num)
     config = picam2.create_preview_configuration(
         controls={"FrameRate": intrinsics.inference_rate},
         buffer_count=12
     )
-    
-    button_pressed_flag = [False]
-    button_press_lock = threading.Lock()
-    previous_label = None
+    return picam2, config
 
-    pi.callback(BUTTON_PIN, pigpio.FALLING_EDGE, lambda gpio, level, tick: button_pressed(button_pressed_flag, button_press_lock, gpio, level, tick))
-    
+
+def register_button(pi, button_pressed_flag, button_press_lock, button_pin=BUTTON_PIN):
+    """Set button_pressed_flag[0] when the button is pressed (falling edge)."""
+    pi.callback(button_pin, pigpio.FALLING_EDGE, lambda gpio, level, tick: button_pressed(button_pressed_flag, button_press_lock, gpio, level, tick))
+
+
+def start_camera(picam2, config, imx500, intrinsics):
     imx500.show_network_fw_progress_bar()
     picam2.start(config)
     if intrinsics.preserve_aspect_ratio:
         imx500.set_auto_aspect_ratio()
-    
+
+
+def run_cycle(picam2, imx500, intrinsics, data_table, url_table, s3_client, labels, s3_bucket,
+              button_pressed_flag, button_press_lock, previous_label, darkness_threshold=DARKNESS_THRESHOLD):
+    """Capture and classify one frame. Return the label to compare the next frame with.
+
+    A pending press requests an upload and is cleared after processing succeeds.
+    """
+    request = picam2.capture_request()
+
+    try:
+        with button_press_lock:
+            triggered = button_pressed_flag[0]
+            if triggered:
+                print("Processing button-triggered image")
+            else:
+                print("Processing regular cycle image")
+            previous_label = process_detection(
+                request, imx500, intrinsics, data_table, url_table, s3_client, labels,
+                s3_bucket=s3_bucket, is_button_triggered=triggered,
+                previous_label=previous_label, darkness_threshold=darkness_threshold,
+            )
+            if triggered:
+                button_pressed_flag[0] = False
+    finally:
+        request.release()
+    return previous_label
+
+
+def main():
+    setup_output_streams()
+    settings = load_settings()
+    s3_bucket = settings['S3_BUCKET_NAME']
+    data_table, url_table, s3_client = create_aws_clients(settings)
+
+    pi = connect_gpio()
+    imx500, intrinsics, labels = load_model()
+    picam2, config = create_camera(imx500, intrinsics)
+
+    button_pressed_flag = [False]
+    button_press_lock = threading.Lock()
+    previous_label = None
+
+    register_button(pi, button_pressed_flag, button_press_lock)
+    start_camera(picam2, config, imx500, intrinsics)
+
     print("Starting cat detection with darkness filter...")
     try:
         while True:
-            request = picam2.capture_request()
+            previous_label = run_cycle(picam2, imx500, intrinsics, data_table, url_table, s3_client, labels, s3_bucket,
+                                       button_pressed_flag, button_press_lock, previous_label)
+            time.sleep(CYCLE_SECONDS)
 
-            try:
-                with button_press_lock:
-                    if button_pressed_flag[0]:
-                        print("Processing button-triggered image")
-                        previous_label = process_detection(request, imx500, intrinsics, data_table, url_table, s3_client, labels,
-                                                           s3_bucket=s3_bucket, is_button_triggered=True, previous_label=previous_label, darkness_threshold=DARKNESS_THRESHOLD)
-                        button_pressed_flag[0] = False
-                    else:
-                        print("Processing regular cycle image")
-                        previous_label = process_detection(request, imx500, intrinsics, data_table, url_table, s3_client, labels,
-                                                           s3_bucket=s3_bucket, previous_label=previous_label, darkness_threshold=DARKNESS_THRESHOLD)
-            finally:
-                request.release()
-            time.sleep(41)
-            
     except KeyboardInterrupt:
         print("Program stopped by user")
     finally:
