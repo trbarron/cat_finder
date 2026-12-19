@@ -91,15 +91,16 @@ Stop with `Ctrl+C`.
 
 ## Testing
 
-You don't need the Pi to run the tests: they replace the camera and GPIO libraries with mocks. Run them on a laptop or in CI.
+Run the detector and framework tests on a laptop or in CI. The tests replace the camera, GPIO and AWS clients with mocks. The following commands work without an API key.
 
 ```bash
-uv sync                 # Python 3.12 dev environment (pytest, numpy, boto3, mutmut, ...)
-uv run pytest -q        # unit tests
-uv run mutmut run       # mutation testing: which bugs would the tests miss?
+uv sync --locked
+uv run --locked pytest -q
+uv run --locked python -m agentic_testing --no-llm
+uv run --locked python -m agentic_testing --no-llm --diff-base origin/dev
 ```
 
-`agentic_testing/` triages the surviving mutants and writes the missing tests with an LLM. See [agentic_testing/README.md](agentic_testing/README.md). To use it on another repository, follow [agentic_testing/PLAYBOOK.md](agentic_testing/PLAYBOOK.md). On every pull request, CI runs the tests and mutation-tests the changed functions.
+The first mutation command measures the whole detector. The second checks functions changed since the merge base with `origin/dev`, as CI does for pull requests. See the [framework guide](agentic_testing/README.md) for optional model-assisted triage and test generation. The [hardening playbook](agentic_testing/PLAYBOOK.md) includes a worked example, the remaining survivors and setup instructions for another repository.
 
 ## AWS Backend
 

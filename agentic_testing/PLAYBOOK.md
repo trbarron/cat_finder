@@ -180,6 +180,29 @@ Copy `.github/workflows/tests.yml` and adjust the push branch. CI tests the suit
 
 Before releases, repeat a full run. Review any new gaps, compare counts, and record the reasoning for surviving equivalents. Look at merged versus closed test PRs with `stats`. A useful stopping point is when each material behavior is tested and each possible bug has a decision.
 
+## Worked example from cat_finder
+
+Both runs used mutmut 3.10.0 on `cat_finder.py` with the same exclusions for print and logging statements. The refactor changed the set of possible mutations, so compare the two complete runs. These scores measure the detector only. The framework has its own tests.
+
+| Revision | Detector tests | Killed | Survived | No tests | Score |
+|---|---:|---:|---:|---:|---:|
+| `1fde42f` with the new configuration | 39 | 202 | 258 | 4 | 43.5% |
+| `55429d3` after hardening | 70 | 456 | 9 | 0 | 98.1% |
+
+First split the hardware setup and one capture cycle out of `main()`. Then test the behavior at boundaries. For example, a second detection at exactly 75% must not write a record. On a button press, verify that the camera, S3 object and database rows refer to the same frame. Also simulate errors. A failed upload must leave the local image intact, and a processing error must release the camera request.
+
+All nine survivors remained in the score. Manual review found no observable difference under the current contracts.
+
+| Location | Count | Why the change appears equivalent |
+|---|---:|---|
+| `process_detection` upload calls | 4 | If the object name is absent or `None`, the helper uses the basename of the saved path. That is already the object name. |
+| `process_detection` fallback | 1 | Both `None` and an empty list take the branch that preserves the previous label. |
+| `register_button` | 2 | The handler uses the edge level and ignores the GPIO number and tick. |
+| `load_model` | 1 | Opening the labels file without a mode defaults to reading text. |
+| `TimestampedStream.write` | 1 | The private flag is only tested for truth. Both `None` and `False` keep subsequent fragments on the same line. |
+
+Revisit these decisions when the helper contracts change. Keep a record of the input and expected effect for any new gap. To reproduce the detector check locally, run `uv run --locked python -m agentic_testing --no-llm`. The camera, GPIO and AWS calls are mocked.
+
 ## Other languages
 
 The method carries over: three-way triage, the gates, questions for mutants that are better than the code, and diff-scoped runs. The implementation relies on Python ASTs, pytest and mutmut. Port the source mapping, insertion, lint, test execution and reporting adapters to the target language. Possible runners include the following.
