@@ -1,194 +1,258 @@
-#!/usr/bin/env python3
-"""
-Triage module for analyzing survived mutants.
+"""Sort open mutants into three outcomes: ignore, write_test, report_bug.
 
-This module provides functions to:
-- Parse mutmut results
-- Extract mutation diffs and context
-- Call LLM to decide if a test should be written
-- Build prompts for test generation
-
-Extracted from mutation_testing/analyze_survived_mutants.py to make
-agentic_testing/ standalone and portable.
+``report_bug`` is the outcome the first version lacked. When the mutant's
+behavior is as good as or better than the original's (the original crashes,
+ignores an error, mishandles an edge case), a test that kills the mutant would
+lock the bug in. Those become a question for a person instead.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
+import hashlib
 import json
-import os
-import re
-import subprocess
-from pathlib import Path
+from dataclasses import asdict, dataclass, field
 
-from .llm_client import call_llm
+from . import source_context as sc
+from .config import Config
+from .llm import LLM, strict_schema
+from .mutation import Mutant
+from .runlog import RunLog
 
-# LLM Configuration
-LLM_MODEL = "gpt-4o-mini"
-LLM_TEMPERATURE = 0.2
+PROMPT_VERSION = "triage-v2.2"
+VERDICTS = ("ignore", "write_test", "report_bug")
+
+# Property order matters: strict structured output is generated in this order,
+# so the model describes both behaviors and says which is better BEFORE it
+# picks a verdict. consistent_verdict() then makes the verdict agree.
+SCHEMA = strict_schema({
+    "distinguishing_input": {
+        "type": "string",
+        "description": "An input or situation where the original and the mutant behave differently. Empty if none.",
+    },
+    "original_behavior": {"type": "string", "description": "What the original code does for that input."},
+    "mutant_behavior": {"type": "string", "description": "What the mutant does for that input."},
+    "better": {
+        "type": "string",
+        "enum": ["original", "mutant", "same"],
+        "description": "original: the mutant breaks something. mutant: the mutant is safer or more correct, so "
+        "the original is probably the bug. same: no observable difference, or only message text differs.",
+    },
+    "verdict": {"type": "string", "enum": list(VERDICTS)},
+    "ignore_kind": {
+        "type": "string",
+        "enum": ["equivalent", "cosmetic", "not_worth_testing", "n/a"],
+        "description": "Only for verdict=ignore; otherwise n/a.",
+    },
+    "reason": {"type": "string", "description": "One or two sentences."},
+    "test_plan": {
+        "type": "string",
+        "description": "For write_test: which test class, inputs and assertion. Otherwise empty.",
+    },
+    "question": {
+        "type": "string",
+        "description": "For report_bug: one yes/no question for the developer. Otherwise empty.",
+    },
+})
+
+SYSTEM = """You review mutation-testing results. A mutant is one small change to the code. \
+"Survived" means the whole test suite still passed with the change applied; "no tests" means no \
+test even runs the changed line.
+
+First describe an input where the two differ and what each does. Then say which behavior is \
+better. Then choose the verdict, which must follow from "better":
+
+better = original -> write_test, or ignore/not_worth_testing. The mutant is a real bug that a good \
+test suite should catch: a wrong return value, a lost write, a skipped check, a crash the original \
+avoids. Give a short test plan that uses an existing test class. This is the most common case.
+
+better = mutant -> report_bug. ONLY when the mutant is safer or more correct than the original: the \
+original crashes (IndexError, TypeError, KeyError...) on an input the mutant handles, or the original \
+ignores an error or leaks a resource that the mutant handles. A test that kills such a mutant would \
+lock the bug in, so a person is asked instead. Write the question as: "When <input>, <function> does \
+<original>. The mutant does <mutant> instead. Is <original> intended?" Never use report_bug just to \
+confirm that correct-looking code is intended.
+
+better = same -> ignore: equivalent (no input can tell them apart) or cosmetic (only text a person \
+reads changes).
+
+not_worth_testing is for real but trivial differences no specification would pin down (a buffer \
+size, a stream's buffering mode). Use it sparingly. "Hard to test" is not a reason to ignore: it \
+is still write_test.
+
+Judge behavior from the code, not from names or comments. Check Python semantics carefully: for \
+example open(path, "R") raises ValueError, it is not the same as "r"."""
 
 
-def parse_survived_mutants(results_path: Path) -> list[str]:
-    """Extract mutant IDs from mutmut results file (lines ending with ': survived')."""
-    if not results_path.exists():
-        return []
-    mutant_ids = []
-    for line in results_path.read_text().splitlines():
-        line = line.strip()
-        if line.endswith(": survived"):
-            mutant_id = line[: line.rindex(": survived")].strip()
-            mutant_ids.append(mutant_id)
-    return mutant_ids
+@dataclass
+class TriageResult:
+    mutant: Mutant
+    verdict: str  # ignore | write_test | report_bug | untriaged | error
+    source: str  # rule | llm | cache | none | error
+    reason: str = ""
+    ignore_kind: str = "n/a"
+    better: str = ""
+    distinguishing_input: str = ""
+    original_behavior: str = ""
+    mutant_behavior: str = ""
+    test_plan: str = ""
+    question: str = ""
+    extra: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["mutant"] = self.mutant.to_dict()
+        return d
 
 
-def mangled_name_from_mutant_id(mutant_id: str) -> str:
-    """e.g. cat_finder.x_add_to_url__mutmut_3 -> cat_finder.x_add_to_url."""
-    if "__mutmut_" in mutant_id:
-        return mutant_id.partition("__mutmut_")[0]
-    return mutant_id
+def build_prompt(cfg: Config, mutant: Mutant, test_source: str) -> str:
+    function = sc.function_context(cfg, mutant)
+    examples = sc.extract_tests(test_source, mutant.covering_tests)
+    header = sc.header_of_test_file(test_source)
+    header_lines = header.splitlines()
+    if len(header_lines) > 60:
+        header = "\n".join(header_lines[:60] + ["# ... (truncated)"])
+    parts = [
+        f"Mutant: {mutant.name}",
+        f"Status: {mutant.status}",
+        f"Location: {mutant.source_file}:{mutant.line} in {mutant.qualname}",
+        "",
+        "Diff (line numbers count from the def line):",
+        "```diff", mutant.diff, "```",
+        "",
+        f"Original {mutant.qualname} (real line numbers):",
+        "```python", function, "```",
+        "",
+        f"Tests that run this code and still pass on the mutant ({len(mutant.covering_tests)} total):",
+    ]
+    parts += [f"```python\n{e}\n```" for e in examples] or ["(none)"]
+    parts += ["", f"Top of {cfg.test_file} (imports and shared setup):", "```python", header, "```"]
+    hints = cfg.hints()
+    if hints:
+        parts += ["", "Notes about this repository:", hints]
+    return "\n".join(parts)
 
 
-def run_mutmut_show(mutant_id: str, package_dir: Path, mutmut_bin: str | None) -> str:
-    """Run 'mutmut show <mutant_id>' and return stdout+stderr."""
-    cmd = [mutmut_bin or "mutmut", "show", mutant_id]
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=package_dir,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        return (result.stdout or "") + (result.stderr or "")
-    except Exception as e:
-        return f"(mutmut show failed: {e})"
+def _cache_key(cfg: Config, mutant: Mutant, prompt: str) -> str:
+    h = hashlib.sha256()
+    for part in (PROMPT_VERSION, cfg.triage_model, mutant.name, prompt):
+        h.update(part.encode())
+        h.update(b"\0")
+    return h.hexdigest()
 
 
-def parse_diff_for_file_and_line(diff_output: str) -> tuple[str | None, int | None]:
+class TriageCache:
+    def __init__(self, cfg: Config):
+        self.path = cfg.cache_dir / "triage_cache.json"
+        self.data = json.loads(self.path.read_text()) if self.path.exists() else {}
+
+    def get(self, key: str) -> dict | None:
+        return self.data.get(key)
+
+    def put(self, key: str, value: dict) -> None:
+        self.data[key] = value
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.data, indent=1))
+
+
+def rule_triage(cfg: Config, mutant: Mutant) -> TriageResult | None:
+    """Decide without an LLM when a simple rule can."""
+    orig_fn, _ = sc.original_function(cfg, mutant)
+    mut_fn = sc.mutant_function(cfg, mutant)
+    if mut_fn is None:
+        return None
+    reason = sc.cosmetic_reason(orig_fn, mut_fn)
+    if reason:
+        kind = "equivalent" if reason.startswith("identical") else "cosmetic"
+        return TriageResult(mutant, "ignore", "rule", reason=reason, ignore_kind=kind)
+    return None
+
+
+def consistent_verdict(answer: dict) -> tuple[str, str]:
+    """``(verdict, ignore_kind)`` that agree with the model's own ``better`` field.
+
+    Cheap models sometimes say the original is better and still pick report_bug
+    (or the reverse). The behavior comparison is the more reliable signal.
     """
-    From mutmut show output, get source file path and approximate line number.
-    Returns (relative_path, 1-based_line) e.g. ('cat_finder.py', 77).
-    """
-    m = re.search(r"^---\s+(\S+)\s*$", diff_output, re.MULTILINE)
-    if not m:
-        return None, None
-    path = m.group(1).strip()
-
-    # Get line number from diff
-    m3 = re.search(r"^@@\s+-(\d+)", diff_output, re.MULTILINE)
-    line = int(m3.group(1)) if m3 else 1
-
-    # Normalize path: mutmut sometimes uses dotted module paths
-    if "/" not in path and not re.search(r"\.\w{1,4}$", path):
-        path = path.replace(".", "/") + ".py"
-
-    return path, line
+    verdict, kind, better = answer["verdict"], answer.get("ignore_kind", "n/a"), answer.get("better", "")
+    if better == "original" and verdict == "report_bug":
+        return "write_test", "n/a"
+    if better == "mutant" and verdict == "write_test":
+        return "report_bug", "n/a"
+    if better == "same" and verdict != "ignore":
+        return "ignore", "equivalent"
+    if verdict == "ignore" and kind == "n/a":
+        kind = "equivalent" if better == "same" else "not_worth_testing"
+    return verdict, kind
 
 
-def get_source_snippet(source_path: Path, around_line: int, context_lines: int = 15) -> str:
-    """Read source file and return lines around the given 1-based line."""
-    if not source_path.exists() or around_line is None:
-        return ""
-    lines = source_path.read_text().splitlines()
-    start = max(0, around_line - 1 - context_lines)
-    end = min(len(lines), around_line + context_lines)
-    snippet = "\n".join(f"{i+1:4d}| {lines[i]}" for i in range(start, end))
-    return snippet
+def _from_answer(mutant: Mutant, answer: dict, source: str) -> TriageResult:
+    fields = {k: answer.get(k, "") for k in SCHEMA["properties"] if k not in {"verdict", "ignore_kind"}}
+    verdict, kind = consistent_verdict(answer)
+    result = TriageResult(mutant, verdict, source, ignore_kind=kind, **fields)
+    if verdict != answer["verdict"]:
+        result.extra["model_verdict"] = answer["verdict"]
+    return result
 
 
-def get_tests_for_mutant(mangled_name: str, stats: dict) -> list[str]:
-    """Return list of test node IDs that run for this mutant."""
-    by_name = stats.get("tests_by_mangled_function_name") or {}
-    return list(by_name.get(mangled_name) or [])
+def triage_all(
+    cfg: Config, llm: LLM | None, mutants: list[Mutant], log: RunLog, fresh: bool = False, use_llm: bool = True
+) -> list[TriageResult]:
+    """Rules first, then the cache, then the LLM. With ``use_llm=False`` (CI without
+    an API key) whatever the rules cannot decide is returned as ``untriaged``."""
+    test_source = cfg.test_path.read_text()
+    cache = TriageCache(cfg)
+    results: dict[str, TriageResult] = {}
+    pending = []
 
-
-def read_test_file_contents(package_dir: Path, test_node_ids: list[str]) -> dict[str, str]:
-    """Read contents of test files referenced by node IDs. Returns { test_path: content }."""
-    paths = set()
-    for node_id in test_node_ids:
-        # test_cat_finder.py::TestClass::test_method -> test_cat_finder.py
-        path = node_id.split("::")[0]
-        paths.add(path)
-    out = {}
-    for path in paths:
-        full = package_dir / path
-        if full.exists():
-            out[path] = full.read_text()
+    for mutant in mutants:
+        ruled = rule_triage(cfg, mutant)
+        if ruled:
+            results[mutant.name] = ruled
+            log.event("triage", mutant=mutant.name, source="rule", verdict=ruled.verdict, reason=ruled.reason)
+            continue
+        prompt = build_prompt(cfg, mutant, test_source)
+        key = _cache_key(cfg, mutant, prompt)
+        cached = None if fresh else cache.get(key)
+        if cached:
+            results[mutant.name] = _from_answer(mutant, cached, "cache")
+            log.event("triage", mutant=mutant.name, source="cache", verdict=cached["verdict"])
         else:
-            out[path] = f"(file not found: {full})"
-    return out
+            pending.append((mutant, prompt, key))
 
+    if pending and not use_llm:
+        for mutant, _, _ in pending:
+            results[mutant.name] = TriageResult(mutant, "untriaged", "none", reason="no LLM in this run")
+        pending = []
+    if pending and llm is None:
+        raise SystemExit("Triage needs an LLM: set OPENAI_API_KEY, or pass --no-llm.")
 
-def build_llm_prompt(entry: dict) -> str:
-    """Build a prompt for the LLM to decide if we should write a test for this mutant."""
-    return f"""You are a software engineer reviewing mutation testing results. A "survived" mutant means the test suite did not fail when this mutation was applied. Your job is to decide if a new or stronger test is worth writing.
+    def ask(item):
+        mutant, prompt, key = item
+        log.event("triage_request", mutant=mutant.name, model=cfg.triage_model, prompt=prompt)
+        answer = llm.structured(model=cfg.triage_model, system=SYSTEM, user=prompt, name="triage", schema=SCHEMA)
+        return mutant, key, answer
 
-**Be conservative.** Most survived mutants do NOT need a new test. Only recommend writing a test if the mutation would cause a **real, observable bug** that affects correctness in production.
+    if pending:
+        print(f"  Asking {cfg.triage_model} about {len(pending)} mutant(s), {cfg.triage_workers} at a time...")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=cfg.triage_workers) as pool:
+        futures = {pool.submit(ask, item): item[0] for item in pending}
+        for future in concurrent.futures.as_completed(futures):
+            mutant = futures[future]
+            try:
+                _, key, answer = future.result()
+            except Exception as e:  # one bad call should not end the run
+                results[mutant.name] = TriageResult(mutant, "error", "error", reason=f"{type(e).__name__}: {e}")
+                log.event("triage_error", mutant=mutant.name, error=str(e))
+                continue
+            cache.put(key, answer)
+            results[mutant.name] = _from_answer(mutant, answer, "llm")
+            log.event("triage", mutant=mutant.name, source="llm", **answer)
 
-**CRITICAL: Carefully check WHERE the mutation occurs.** Look at the diff closely:
-- If the changed line is INSIDE a print(), logging, logger, or warning call, it is a display-only change — do NOT recommend a test, even if the change involves arithmetic or variable substitution within the message string.
-- If the mutation changes an argument to print/log (e.g. `print(f"...{{len(x) - 1}}")` becomes `print(f"...{{len(x) + 1}}")"`), that is still just a logging change. The arithmetic change is inside the log message, NOT in business logic.
-- Only flag arithmetic or logic changes when they affect a **return value, assignment, conditional, or function argument that controls program behavior** — NOT when they only affect what gets printed.
-
-Do NOT recommend tests for:
-- ANY mutation whose changed code is an argument to print(), logging.*, logger.*, or warnings.warn()
-- String formatting differences in log/warning/error messages
-- Replacing a print/log call's content with None or a different string
-- Cosmetic changes (variable names in error messages, f-string tweaks)
-- Equivalent mutations that produce the same observable behavior
-- Changes to code that only affects developer-facing output (not return values, not side effects)
-- **Mutations inside main()** — main() requires pigpio, Picamera2, IMX500, camera, boto3, and complex hardware mocking that cannot be reliably unit tested. If the mutation is in main()'s setup code (pi.callback, camera config, etc.), do NOT recommend a test.
-
-Only recommend a test if the mutation changes a **return value, a stored value (e.g. database entry), a control flow decision, or an externally visible side effect** in a way that would be wrong.
-
-**CRITICAL: Check if existing tests already cover the mutated branch.**
-- Look at the test file content provided below. If an existing test already exercises the SAME code path / condition that the mutant changes, a new test is unlikely to help — the mutant likely survives for a reason other than missing coverage (e.g., equivalent mutation).
-- Only recommend a new test if you can identify a SPECIFIC input that sits on the exact boundary the mutant changes (e.g., `<` vs `<=` at threshold=10 means testing with exactly 10).
-- If the mutant changes a module-level constant, check whether any test actually exercises the code path that USES that constant (not just calls the function with a different default).
-- Do NOT recommend tests that would be equivalent to existing ones (same branch, same kind of input).
-
-**Mutant ID:** {entry["mutant_id"]}
-
-**What the mutation did (diff):**
-```
-{entry.get("diff", "(no diff)")}
-```
-
-**Source file:** {entry.get("source_file", "?")}
-**Relevant source snippet (line numbers on the left):**
-```
-{entry.get("source_snippet", "(no snippet)")}
-```
-
-**Tests that run when this code is exercised (but did not fail):**
-{chr(10).join('- ' + t for t in entry.get("tests_that_run", []))}
-
-**Relevant test file(s) content (excerpts):**
-{entry.get("test_files_content", "(none)")}
-
-**Task:** Should we write or strengthen a test for this mutation?
-
-Respond in JSON only, no markdown. If should_write_test is true, include an "agent_prompt" field with a detailed prompt that a coding agent can use to write the test. The agent prompt MUST specify:
-1. Which test file and EXISTING test class (never suggest creating a new class)
-2. What inputs to use
-3. What to assert (the ORIGINAL code's behavior, not the mutant's)
-4. Why this kills the mutant
-
-{{"should_write_test": true or false, "reason": "one or two sentences", "suggestion": "one-line hint if should_write_test is true, otherwise empty string", "agent_prompt": "detailed agent-ready prompt if should_write_test is true, otherwise empty string"}}
-
-Example agent_prompts (only when should_write_test is true):
-
-Example 1 (bounds check):
-"In test_cat_finder.py, add a test to TestGetLabel that calls get_label with idx=3 (exactly len(labels)) and asserts the return value is 'unknown'. This tests the correct behavior of the original code (idx >= len returns 'unknown'). The mutant changed >= to >, so it would incorrectly return labels[3] and crash. The source function is get_label in cat_finder.py."
-
-Example 2 (comparison operator):
-"In test_cat_finder.py, add a test to TestIsImageTooDark that creates an image with average brightness equal to the threshold (e.g., 30) and asserts that is_image_too_dark returns False. This tests the correct behavior of the original code (brightness < threshold). The mutant changed < to <=, so it would incorrectly return True, killing the mutant."
-"""
-
-
-def fetch_llm_analysis(prompt: str, api_key: str) -> dict | None:
-    """Call OpenAI API (or compatible) and return parsed JSON analysis."""
-    try:
-        messages = [{"role": "user", "content": prompt}]
-        return call_llm(messages, api_key, model=LLM_MODEL, temperature=LLM_TEMPERATURE, timeout=60)
-    except Exception as e:
-        return {"error": str(e), "should_write_test": None, "reason": "", "suggestion": ""}
+    cache.save()
+    errors = [r for r in results.values() if r.verdict == "error"]
+    if pending and len(errors) == len(pending):
+        raise SystemExit(f"Every triage call failed. First error: {errors[0].reason}")
+    return [results[m.name] for m in mutants]

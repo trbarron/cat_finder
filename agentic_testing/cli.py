@@ -1,621 +1,133 @@
-#!/usr/bin/env python3
+"""Command line: ``python -m agentic_testing [run|stats] [options]``.
+
+Examples:
+    python -m agentic_testing --dry-run                 # mutate and triage only
+    python -m agentic_testing --limit 5                 # write tests, approve each one
+    python -m agentic_testing --auto --pr each          # no prompts, one PR per test
+    python -m agentic_testing --diff-base origin/dev    # only what this branch changed
+    python -m agentic_testing stats                     # score history, PR acceptance
 """
-CLI for agentic testing loop.
 
-Usage:
-    # Interactive mode (human approves each test)
-    python -m agentic_testing.cli
-
-    # Auto mode (no approval, commit at end)
-    python -m agentic_testing.cli --auto
-
-    # Limit to first N mutants
-    python -m agentic_testing.cli --limit 5
-
-    # Dry run (don't modify files)
-    python -m agentic_testing.cli --dry-run
-"""
+from __future__ import annotations
 
 import argparse
-import concurrent.futures
-import json
 import os
-import subprocess
 import sys
-from pathlib import Path
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass  # dotenv not required if env vars set directly
-
-from .triage import (
-    parse_survived_mutants,
-    mangled_name_from_mutant_id,
-    run_mutmut_show,
-    parse_diff_for_file_and_line,
-    get_source_snippet,
-    get_tests_for_mutant,
-    read_test_file_contents,
-    build_llm_prompt,
-    fetch_llm_analysis,
-)
-from .agent_loop import run_agent_loop
-from .mutahunter_parser import parse_mutahunter_results
-from .phase_logger import PhaseLogger
+from . import pipeline, reporting
+from .config import load_config
 
 
-def run_mutahunter(
-    package_dir: Path,
-    source_file: str = "cat_finder.py",
-    test_file: str = "test_cat_finder.py",
-    model: str = "gpt-5-mini",
-    phase_logger: "PhaseLogger | None" = None,
-    limit: int | None = None,
-) -> bool:
-    """Run mutahunter to generate LLM-powered mutations."""
-    print("\n" + "=" * 80)
-    print("STEP 1: MUTATION GENERATION (LLM-Powered)")
-    print("=" * 80)
-    print(f"Engine: mutahunter")
-    print(f"Source: {source_file}")
-    print(f"Model:  {model}")
-    print("=" * 80)
-
-    venv_path = Path(__file__).parent / "venv"
-    venv_python = venv_path / "bin" / "python"
-
-    if not venv_python.exists():
-        print("\nError: venv not found at", venv_path, file=sys.stderr)
-        print("Run: cd agentic_testing && python3.11 -m venv venv", file=sys.stderr)
-        return False
-
-    # Import and run mutahunter wrapper
-    from .run_mutahunter import run_mutahunter as run_mh
-
-    # Test command using venv python
-    test_command = f"{venv_python} -m pytest {test_file} -v"
-
-    success = run_mh(
-        source_file=source_file,
-        test_file=test_file,
-        test_command=test_command,
-        model=model,
-        venv_path=venv_path,
-    )
-
-    if not success:
-        return False
-
-    # Parse mutahunter results
-    print("\nParsing mutahunter results...")
-    max_survived = min(limit, 30) if limit else 30
-    mutant_entries = parse_mutahunter_results(package_dir, source_file, max_survived=max_survived, phase_logger=phase_logger)
-
-    # Cache parsed results
-    cache_dir = package_dir / ".agentic_testing_cache"
-    cache_dir.mkdir(exist_ok=True)
-    results_cache = cache_dir / "mutahunter_parsed.json"
-    results_cache.write_text(json.dumps(mutant_entries, indent=2))
-    print(f"Parsed results cached to {results_cache}")
-
-    return True
-
-
-def run_mutmut(package_dir: Path, source_file: str = "cat_finder.py", phase_logger: "PhaseLogger | None" = None) -> bool:
-    """Run mutmut to generate mutations."""
-    print("\n" + "=" * 80)
-    print("STEP 1: MUTATION GENERATION (Rule-Based)")
-    print("=" * 80)
-    print(f"Engine: mutmut")
-    print(f"Source: {source_file}")
-    print("=" * 80)
-
-    # Use venv Python if available
-    venv_python = Path(__file__).parent / "venv" / "bin" / "python"
-    python_cmd = str(venv_python) if venv_python.exists() else sys.executable
-
-    # Use the custom run_mutmut.py wrapper (from agentic_testing folder)
-    mutmut_wrapper = Path(__file__).parent / "run_mutmut.py"
-
-    # mutmut v3 reads config from setup.cfg (paths_to_mutate, runner, etc.)
-    # No CLI flags needed -- just "run"
-    cmd = [
-        python_cmd,
-        str(mutmut_wrapper),
-        "run",
-    ]
-
+def _load_env() -> None:
     try:
-        result = subprocess.run(cmd, cwd=package_dir, capture_output=True, text=True)
-        print(result.stdout)
-        if result.stderr:
-            print(result.stderr, file=sys.stderr)
-        if phase_logger:
-            phase_logger.log_mutation("mutmut", source_file, result.stdout + (result.stderr or ""))
-
-        # Generate results file
-        results_cmd = [python_cmd, str(mutmut_wrapper), "results"]
-        cache_dir = package_dir / ".agentic_testing_cache"
-        cache_dir.mkdir(exist_ok=True)
-        results_output = cache_dir / "mutmut_results.txt"
-
-        with open(results_output, "w") as f:
-            result = subprocess.run(
-                results_cmd, cwd=package_dir, capture_output=True, text=True
-            )
-            f.write(result.stdout)
-
-        print(f"\nResults written to {results_output}")
-        return True
-
-    except Exception as e:
-        print(f"Error running mutmut: {e}", file=sys.stderr)
-        return False
+        from dotenv import find_dotenv, load_dotenv
+    except ImportError:
+        return
+    load_dotenv(find_dotenv(usecwd=True))
 
 
-
-def triage_mutahunter_entries(
-    mutant_entries: list[dict], package_dir: Path, api_key: str,
-    phase_logger: "PhaseLogger | None" = None,
-) -> list[dict]:
-    """Triage mutahunter mutant entries with LLM (parallel)."""
-    # Phase 1: Build all triage entries and prompts locally (fast)
-    triage_entries = []
-    prompts = []
-
-    # Read test files once (shared across all entries)
-    test_files_content = read_test_file_contents(
-        package_dir, ["test_cat_finder.py"]
-    )
-    test_content_str = ""
-    for path, content in test_files_content.items():
-        lines = content.splitlines()
-        if len(lines) > 120:
-            content = "\n".join(lines[:120]) + "\n... (truncated)"
-        test_content_str += f"--- {path} ---\n{content}\n\n"
-    test_content_str = test_content_str.strip()
-
-    for entry in mutant_entries:
-        mutant_id = entry.get("mutant_id", "unknown")
-        source_file = entry.get("source_file")
-        line_no = entry.get("line_no")
-        source_snippet = ""
-
-        if source_file and line_no:
-            source_path = package_dir / source_file
-            if source_path.exists():
-                source_snippet = get_source_snippet(source_path, line_no)
-
-        triage_entry = {
-            "mutant_id": mutant_id,
-            "mangled_name": entry.get("mangled_name", ""),
-            "diff": entry.get("diff", ""),
-            "source_file": source_file,
-            "source_snippet": source_snippet,
-            "tests_that_run": ["test_cat_finder.py"],
-            "test_files_content": test_content_str,
-            "mutant_file": entry.get("mutant_file", ""),
-            "line_no": entry.get("line_no"),
-        }
-
-        prompt = build_llm_prompt(triage_entry)
-        if phase_logger:
-            phase_logger.log_triage_request(mutant_id, prompt)
-
-        triage_entries.append(triage_entry)
-        prompts.append(prompt)
-
-    # Phase 2: Parallel LLM calls
-    print(f"\n  Triaging {len(triage_entries)} mutant(s) in parallel (max_workers=5)...")
-    triaged_mutants = []
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-        future_to_idx = {
-            executor.submit(fetch_llm_analysis, prompt, api_key): idx
-            for idx, prompt in enumerate(prompts)
-        }
-
-        for future in concurrent.futures.as_completed(future_to_idx):
-            idx = future_to_idx[future]
-            triage_entry = triage_entries[idx]
-            mutant_id = triage_entry["mutant_id"]
-
-            analysis = future.result()
-            triage_entry["llm_analysis"] = analysis
-
-            if phase_logger:
-                phase_logger.log_triage_response(mutant_id, analysis)
-
-            should_write = analysis.get("should_write_test", False)
-            reason = analysis.get("reason", "")
-
-            print(f"  [{idx+1}/{len(triage_entries)}] {mutant_id}: should_write={should_write} | {reason}")
-
-            if should_write:
-                triaged_mutants.append(triage_entry)
-
-    print(f"\n{len(triaged_mutants)} mutant(s) need tests (after triage)")
-    return triaged_mutants
-
-
-def triage_mutants(
-    package_dir: Path,
-    api_key: str,
-    limit: int | None = None,
-    mutation_engine: str = "mutmut",
-    phase_logger: "PhaseLogger | None" = None,
-) -> list[dict]:
-    """
-    Run triage on survived mutants using LLM.
-
-    This reuses the logic from analyze_survived_mutants.py.
-    """
-    print("\n" + "=" * 80)
-    print("STEP 2: LLM TRIAGE")
-    print("=" * 80)
-
-    cache_dir = package_dir / ".agentic_testing_cache"
-    cache_dir.mkdir(exist_ok=True)
-
-    # Load mutants based on engine
-    if mutation_engine == "mutahunter":
-        # Load parsed mutahunter results
-        mutahunter_cache = cache_dir / "mutahunter_parsed.json"
-        if not mutahunter_cache.exists():
-            print("Error: No mutahunter results found. Run with --skip-mutation=false first.")
-            return []
-
-        mutant_entries = json.loads(mutahunter_cache.read_text())
-        print(f"Found {len(mutant_entries)} survived mutant(s) from mutahunter")
-
-        if limit:
-            mutant_entries = mutant_entries[:limit]
-            print(f"Limited to first {limit} mutant(s)")
-
-        # Process mutahunter entries (already have diff and source info)
-        return triage_mutahunter_entries(mutant_entries, package_dir, api_key, phase_logger=phase_logger)
-
-    else:
-        # Original mutmut logic
-        results_path = cache_dir / "mutmut_results.txt"
-        stats_path = package_dir / "mutants" / "mutmut-stats.json"
-
-        survived = parse_survived_mutants(results_path)
-        if not survived:
-            print("No survived mutants found.")
-            return []
-
-        print(f"Found {len(survived)} survived mutant(s)")
-
-        if limit:
-            survived = survived[:limit]
-            print(f"Limited to first {limit} mutant(s)")
-
-    # Load stats
-    stats = {}
-    if stats_path.exists():
-        stats = json.loads(stats_path.read_text())
-
-    # Find mutmut binary
-    mutmut_bin = None
-    venv_mutmut = package_dir / "../../.venv/bin/mutmut"
-    if venv_mutmut.exists():
-        mutmut_bin = str(venv_mutmut.resolve())
-
-    # Phase 1: Build all entries locally (includes run_mutmut_show which is local)
-    entries = []
-    prompts = []
-
-    for i, mutant_id in enumerate(survived):
-        print(f"\n  [{i+1}/{len(survived)}] Preparing {mutant_id}...")
-
-        mangled = mangled_name_from_mutant_id(mutant_id)
-        diff_output = run_mutmut_show(mutant_id, package_dir, mutmut_bin)
-        source_file_rel, line_no = parse_diff_for_file_and_line(diff_output)
-
-        source_path = (package_dir / source_file_rel) if source_file_rel else None
-        source_snippet = ""
-        if source_path and line_no:
-            source_snippet = get_source_snippet(source_path, line_no)
-
-        tests_that_run = get_tests_for_mutant(mangled, stats)
-        test_files_content = read_test_file_contents(package_dir, tests_that_run)
-
-        # Truncate long test files
-        test_content_str = ""
-        for path, content in test_files_content.items():
-            lines = content.splitlines()
-            if len(lines) > 120:
-                content = "\n".join(lines[:120]) + "\n... (truncated)"
-            test_content_str += f"--- {path} ---\n{content}\n\n"
-
-        entry = {
-            "mutant_id": mutant_id,
-            "mangled_name": mangled,
-            "diff": diff_output.strip(),
-            "source_file": source_file_rel,
-            "source_snippet": source_snippet,
-            "tests_that_run": tests_that_run,
-            "test_files_content": test_content_str.strip(),
-        }
-
-        prompt = build_llm_prompt(entry)
-        if phase_logger:
-            phase_logger.log_triage_request(mutant_id, prompt)
-
-        entries.append(entry)
-        prompts.append(prompt)
-
-    # Phase 2: Parallel LLM calls
-    print(f"\n  Triaging {len(entries)} mutant(s) in parallel (max_workers=5)...")
-    triaged_mutants = []
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-        future_to_idx = {
-            executor.submit(fetch_llm_analysis, prompt, api_key): idx
-            for idx, prompt in enumerate(prompts)
-        }
-
-        for future in concurrent.futures.as_completed(future_to_idx):
-            idx = future_to_idx[future]
-            entry = entries[idx]
-            mutant_id = entry["mutant_id"]
-
-            analysis = future.result()
-            entry["llm_analysis"] = analysis
-
-            if phase_logger:
-                phase_logger.log_triage_response(mutant_id, analysis)
-
-            should_write = analysis.get("should_write_test", False)
-            reason = analysis.get("reason", "")
-
-            print(f"  [{idx+1}/{len(entries)}] {mutant_id}: should_write={should_write} | {reason}")
-
-            if should_write:
-                triaged_mutants.append(entry)
-
-    print(f"\n{len(triaged_mutants)} mutant(s) need tests (after triage)")
-    return triaged_mutants
-
-
-def create_pr(package_dir: Path, summary: dict, mutation_engine: str = "mutmut") -> bool:
-    """Create a pull request with the generated tests."""
-    print("\n\nCreating pull request...")
-    print("=" * 80)
-
-    try:
-        from datetime import datetime
-
-        # Create unique branch name with timestamp
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        branch_name = f"agentic-testing-{timestamp}"
-
-        print(f"Creating new branch: {branch_name}")
-
-        # Create and checkout new branch
-        subprocess.run(
-            ["git", "checkout", "-b", branch_name], cwd=package_dir, check=True
-        )
-
-        # Stage changes
-        subprocess.run(
-            ["git", "add", "test_cat_finder.py"], cwd=package_dir, check=True
-        )
-
-        # Check if there are changes to commit
-        result = subprocess.run(
-            ["git", "diff", "--cached", "--quiet"],
-            cwd=package_dir,
-            capture_output=True,
-        )
-
-        if result.returncode == 0:
-            print("No changes to commit")
+def _approver(triaged, test_class, test_code, verdict) -> bool:
+    print("\n" + "-" * 72)
+    print(f"Proposed test for {triaged.mutant.name} -> {verdict.node_id}")
+    for check in verdict.checks:
+        print(f"  passed: {check}")
+    print("-" * 72)
+    print(test_code.rstrip())
+    print("-" * 72)
+    while True:
+        answer = input("Keep this test? [y/n]: ").strip().lower()
+        if answer in {"y", "yes"}:
+            return True
+        if answer in {"n", "no"}:
             return False
 
-        # Create commit
-        already_killed_count = sum(1 for r in summary.get('results', [])
-                                    if r.get('status') == 'already_killed')
 
-        commit_msg = f"""Add tests from agentic testing loop
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="agentic_testing", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command")
 
-Generated {summary['success']} new test(s) to kill survived mutants.
+    run = sub.add_parser("run", help="mutate, triage and write tests (the default)")
+    run.add_argument("--auto", action="store_true", help="keep every test that passes the checks, without asking")
+    run.add_argument("--dry-run", action="store_true", help="mutate and triage only; change no files")
+    run.add_argument("--limit", type=int, help="work on at most N open mutants")
+    run.add_argument("--only", metavar="GLOB", help="only mutants whose name matches, e.g. 'cat_finder.x_get_label*'")
+    run.add_argument("--diff-base", metavar="REF", help="only mutate functions changed since REF (e.g. origin/dev)")
+    run.add_argument("--skip-mutation", action="store_true", help="reuse the last mutmut results")
+    run.add_argument("--no-llm", action="store_true",
+                     help="rules only: list surviving mutants without triage or tests (for CI without an API key)")
+    run.add_argument("--fresh-triage", action="store_true", help="ignore cached triage answers")
+    run.add_argument("--pr", choices=["none", "each", "batch"], default="none",
+                     help="open pull requests for accepted tests (default: leave them in the test file)")
+    run.add_argument("--keep-tests", action="store_true", help="with --pr, also keep the tests in this checkout")
+    run.add_argument("--file-issues", action="store_true", help="open a GitHub issue for each possible bug")
+    run.add_argument("--comment-pr", metavar="NUMBER", help="post a summary with the bug questions on this PR")
+    run.add_argument("--model", help="model for test generation (or AGENTIC_GENERATE_MODEL)")
+    run.add_argument("--triage-model", help="model for triage (or AGENTIC_TRIAGE_MODEL)")
+    run.add_argument("--max-attempts", type=int, help="try_test calls allowed per mutant")
+    run.add_argument("--max-children", type=int, help="parallel mutmut workers")
+    run.add_argument("--no-final-score", action="store_true", help="skip the last full mutmut run")
 
-Stats:
-- Success: {summary['success']}
-- Already killed: {already_killed_count}
-- Errors: {summary['error']}
-- Skipped: {summary['skipped']}
-- Mutation engine: {mutation_engine}
-
-Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>"""
-
-        subprocess.run(
-            ["git", "commit", "-m", commit_msg], cwd=package_dir, check=True
-        )
-
-        print(f"Pushing branch to remote...")
-
-        # Push to remote
-        subprocess.run(
-            ["git", "push", "-u", "origin", branch_name], cwd=package_dir, check=True
-        )
-
-        # Create PR using gh
-        pr_body = f"""## Summary
-Automatically generated tests to kill survived mutants from mutation testing.
-
-## Results
-- Tests generated: {summary['success']}
-- Already killed (by previous tests): {already_killed_count}
-- Errors: {summary['error']}
-- Skipped: {summary['skipped']}
-- Mutation engine: {mutation_engine}
-
-## Test Coverage
-These tests were generated by:
-1. Running mutation testing with {mutation_engine}
-2. Triaging mutations with LLM (filtering cosmetic changes)
-3. Generating targeted tests for critical mutations
-4. Verifying tests kill the mutants
-
-Each test is designed to catch a specific mutation that would otherwise go undetected.
-"""
-
-        subprocess.run(
-            [
-                "gh",
-                "pr",
-                "create",
-                "--title",
-                "Add tests from agentic testing loop",
-                "--body",
-                pr_body,
-                "--base",
-                "dev",
-            ],
-            cwd=package_dir,
-            check=True,
-        )
-
-        print("Pull request created successfully")
-        return True
-
-    except subprocess.CalledProcessError as e:
-        print(f"Error creating PR: {e}", file=sys.stderr)
-        return False
+    sub.add_parser("stats", help="mutation score over time and how many generated PRs were merged")
+    return parser
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Agentic testing loop - automatically generate tests for survived mutants"
-    )
-    parser.add_argument(
-        "--auto",
-        action="store_true",
-        help="Auto mode: skip human approval and create PR automatically",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Dry run: don't modify files or create PR",
-    )
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=None,
-        help="Limit to first N mutants (for testing)",
-    )
-    parser.add_argument(
-        "--skip-mutation",
-        action="store_true",
-        help="Skip running mutation generation (use existing results)",
-    )
-    parser.add_argument(
-        "--skip-triage",
-        action="store_true",
-        help="Skip triage step (use existing triage results from triage.json)",
-    )
-    parser.add_argument(
-        "--mutation-engine",
-        choices=["mutmut", "mutahunter"],
-        default="mutmut",
-        help="Mutation engine: mutmut (rule-based, fast) or mutahunter (LLM-powered, semantic)",
-    )
-    parser.add_argument(
-        "--source-file",
-        default="cat_finder.py",
-        help="Source file to mutate (default: cat_finder.py)",
-    )
-    parser.add_argument(
-        "--test-file",
-        default="test_cat_finder.py",
-        help="Test file (default: test_cat_finder.py)",
-    )
-    args = parser.parse_args()
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] not in {"run", "stats", "-h", "--help"}:
+        argv.insert(0, "run")
+    args = build_parser().parse_args(argv)
+    _load_env()
+    cfg = load_config()
 
-    # Get package directory
-    package_dir = Path(__file__).resolve().parent.parent
-
-    # Get API key
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        print("Error: OPENAI_API_KEY environment variable not set", file=sys.stderr)
-        return 1
-
-    print("=" * 80)
-    print("AGENTIC TESTING LOOP".center(80))
-    print("Inspired by Meta's ACH System".center(80))
-    print("=" * 80)
-
-    # Create phase logger
-    cache_dir = package_dir / ".agentic_testing_cache"
-    cache_dir.mkdir(exist_ok=True)
-    phase_logger = PhaseLogger(cache_dir)
-    print(f"Logging to: {phase_logger.run_dir}")
-
-    # Step 1: Run mutation engine (unless skipped)
-    if not args.skip_mutation:
-        if args.mutation_engine == "mutmut":
-            if not run_mutmut(package_dir, args.source_file, phase_logger=phase_logger):
-                return 1
-        elif args.mutation_engine == "mutahunter":
-            if not run_mutahunter(package_dir, args.source_file, args.test_file, phase_logger=phase_logger, limit=args.limit):
-                return 1
-    else:
-        print(f"Skipping {args.mutation_engine} run (using existing results)")
-
-    # Step 2: Triage mutants (unless skipped)
-    triage_results = []
-    cache_dir = package_dir / ".agentic_testing_cache"
-    cache_dir.mkdir(exist_ok=True)
-    triage_cache_path = cache_dir / "triage.json"
-
-    if args.skip_triage and triage_cache_path.exists():
-        print(f"Loading triage results from {triage_cache_path}")
-        triage_results = json.loads(triage_cache_path.read_text())
-    else:
-        triage_results = triage_mutants(
-            package_dir, api_key, args.limit, args.mutation_engine,
-            phase_logger=phase_logger,
-        )
-
-        # Cache triage results
-        triage_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        triage_cache_path.write_text(json.dumps(triage_results, indent=2))
-        print(f"\nTriage results cached to {triage_cache_path}")
-
-    if not triage_results:
-        print("\nNo mutants need tests. Exiting.")
+    if args.command == "stats":
+        print(reporting.stats_report(cfg))
         return 0
 
-    # Step 3: Run agentic loop
-    print("\n" + "=" * 80)
-    print("STEP 3: TEST GENERATION & VERIFICATION")
-    print("=" * 80)
-    print(f"Mode: {'INTERACTIVE (approval required)' if not args.auto else 'AUTOMATED'}")
-    print(f"Processing: {len(triage_results)} mutant(s)")
-    print("=" * 80)
+    if args.model:
+        cfg.generate_model = args.model
+    if args.triage_model:
+        cfg.triage_model = args.triage_model
+    if args.max_attempts:
+        cfg.max_attempts = args.max_attempts
+    if args.diff_base and args.comment_pr is None and os.getenv("AGENTIC_COMMENT_PR"):
+        args.comment_pr = os.getenv("AGENTIC_COMMENT_PR")
 
-    summary = run_agent_loop(
-        triage_results=triage_results,
-        package_dir=package_dir,
-        api_key=api_key,
-        interactive=not args.auto,
+    if args.no_llm:
+        args.dry_run = True
+    interactive = not args.auto and not args.dry_run
+    if interactive and not sys.stdin.isatty():
+        print("Not running in a terminal, so tests cannot be approved one by one. Pass --auto or --dry-run.",
+              file=sys.stderr)
+        return 2
+
+    llm = None
+    if os.getenv("OPENAI_API_KEY") and not args.no_llm:
+        from .llm import OpenAILLM
+
+        llm = OpenAILLM()
+        llm.check_models(cfg.triage_model, *([] if args.dry_run else [cfg.generate_model]))
+
+    opts = pipeline.Options(
+        diff_base=args.diff_base,
+        skip_mutation=args.skip_mutation,
         dry_run=args.dry_run,
         limit=args.limit,
-        mutation_engine=args.mutation_engine,
-        phase_logger=phase_logger,
+        only=args.only,
+        fresh_triage=args.fresh_triage,
+        pr=args.pr,
+        keep_tests=args.keep_tests,
+        file_issues=args.file_issues,
+        comment_pr=args.comment_pr,
+        final_score=not args.no_final_score,
+        max_children=args.max_children,
+        use_llm=not args.no_llm,
     )
-
-    # Step 4: Create PR if auto mode and not dry run
-    if args.auto and not args.dry_run and summary["success"] > 0:
-        create_pr(package_dir, summary, args.mutation_engine)
-
-    print("\n\nAgentic testing loop complete.")
+    try:
+        pipeline.run(cfg, opts, llm, approve=_approver if interactive else None)
+    except KeyboardInterrupt:
+        print("\nStopped. The test file is back to its last accepted state.", file=sys.stderr)
+        return 130
     return 0
 
 

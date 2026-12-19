@@ -1,219 +1,107 @@
-# Agentic Testing Loop
+# agentic_testing
 
-Automatically generate tests to kill survived mutants using LLM-powered test generation and self-correcting iteration loops.
+This package finds the bugs your tests would miss, and then writes the missing tests.
 
-Inspired by Meta's ACH (Automated Compliance Hardening) paper: [Revolutionizing Software Testing with LLM-Powered Bug Catchers](https://engineering.fb.com/2025/02/05/security/revolutionizing-software-testing-llm-powered-bug-catchers-meta-ach/)
+mutmut makes small changes ("mutants") to the code and runs the tests against each one. A mutant that no test catches is "open". An LLM triages every open mutant into one of three outcomes:
 
-## Quick Start
+| Outcome | Meaning | What happens |
+|---|---|---|
+| `ignore` | The mutant can't change behavior, or it only changes message text. | Nothing. |
+| `write_test` | The mutant is a real bug that the tests miss. | A tool-using LLM loop writes a test and must get it through every gate. |
+| `report_bug` | The mutant is *safer* than the current code (for example, the current code crashes and the mutant doesn't). | A test that killed this mutant would lock the bug in, so a person is asked: "is this intended?" |
 
-```bash
-# One-time setup
-cd agentic_testing
-./setup.sh
+To bring this to another repository, see [PLAYBOOK.md](PLAYBOOK.md).
 
-# Run from cat_finder directory
-cd ..
-python3 -m agentic_testing.cli
-```
-
-## How It Works
-
-1. **Mutation Generation**: Runs mutmut (rule-based) or mutahunter (LLM-powered)
-2. **Mutant Testing**: Parser runs the test suite against each mutant to determine killed vs survived (including any untested mutants from incomplete mutahunter runs)
-3. **LLM Triage**: Analyzes survived mutants to filter out false positives (uses gpt-4o-mini)
-4. **Pre-Filter**: Bulk-checks all mutants against existing tests upfront, skipping already-killed ones
-5. **Test Generation**: Uses gpt-5-mini to generate targeted tests with full source context
-6. **Self-Correction**: Automatically fixes failed tests with full traceback context (up to 5 iterations, uses gpt-4o-mini)
-7. **Verification**: Confirms tests pass with original code and fail with mutant code
-
-## Setup
-
-### Virtual Environment
-
-The module uses its own venv for dependency isolation. **Python 3.11 required** (mutahunter dependency limitation).
-
-Run the setup script:
+## Run it
 
 ```bash
-cd agentic_testing
-./setup.sh
+uv sync                                          # dev + agentic dependency groups
+export OPENAI_API_KEY=...                        # or put it in .env
+
+uv run python -m agentic_testing --dry-run       # mutate and triage only, change nothing
+uv run python -m agentic_testing --limit 10      # write tests, approve each one
+uv run python -m agentic_testing --auto --pr each   # no prompts, one PR per accepted test
+uv run python -m agentic_testing --diff-base origin/dev   # only functions this branch changed
+uv run python -m agentic_testing --no-llm --diff-base origin/dev   # CI: list open mutants, free
+uv run python -m agentic_testing stats           # score history and PR acceptance rate
 ```
 
-This creates the venv, installs dependencies, installs mutahunter, and applies the mutahunter bug fix.
+Useful options:
 
-### Environment Variables
+- `--only 'cat_finder.x_process_detection*'` limits the run to mutants whose names match.
+- `--skip-mutation` reuses the last mutmut results.
+- `--fresh-triage` ignores cached triage answers.
+- `--file-issues` opens a GitHub issue for each possible bug.
+- `--comment-pr N` posts the summary and questions on PR N.
 
-Required: `OPENAI_API_KEY` for LLM calls
+Models: both steps default to `gpt-5.4-mini`. To override, set `AGENTIC_TRIAGE_MODEL` and `AGENTIC_GENERATE_MODEL`, use `--model` and `--triage-model`, or set `triage_model` and `generate_model` in `[tool.agentic_testing]`. Any OpenAI-compatible endpoint works through `OPENAI_BASE_URL`. A startup check stops the run if a model name is wrong.
 
-Create `.env` in the `cat_finder` directory:
-```bash
-OPENAI_API_KEY=sk-...
-```
+## What a generated test must pass
 
-## Example Runs
+The LLM calls `try_test`. That tool runs these gates, cheapest first, and returns the first failure together with the real pytest output:
 
-### Mutmut (rule-based, fast)
+1. **Lint** (`lint.py`):
+   - at least one assertion
+   - refers to the mutated function
+   - doesn't patch the function under test
+   - no source inspection
+   - doesn't expect a crash (`IndexError`, `TypeError` and similar)
+   - not only print assertions
+   - at most `max_test_lines` lines
+2. **Inserts cleanly** (`edit.py`, using `ast`): goes into an existing class, uses a new name, takes `self`.
+3. **Passes on the original code.**
+4. **Fails on the mutant**, which means mutmut reports it killed (`mutmut run <name>`).
+5. **Not flaky:** passes `flaky_runs` more times on the original.
+6. **The whole test file still passes.**
 
-```bash
-# Full interactive run — mutmut generates mutants, you approve each test
-python3 -m agentic_testing.cli
+The model keeps the whole conversation, so each new attempt sees what went wrong. It can also stop with `report_bug` or `give_up`. In interactive mode you approve each test only after it has passed every gate.
 
-# Auto mode — no approval, creates PR at end
-python3 -m agentic_testing.cli --auto
+## Safety
 
-# Limit to 5 mutants for a quick test
-python3 -m agentic_testing.cli --limit 5 --auto
+- **The source is never written.** mutmut keeps mutants in `mutants/` and switches between them at runtime. The old version copied each mutant over the real source file.
+- **The test file is snapshotted before each mutant.** It is restored on any failure, including Ctrl-C, unless a test is accepted.
+- **PRs are built in a temporary `git worktree` of `origin/<base>`.** Your checkout is never stashed, switched or committed to.
+- With `--pr`, accepted tests are removed from your working copy after their PRs are opened, unless you pass `--keep-tests`.
 
-# Re-run with existing mutmut results (skip mutation step)
-python3 -m agentic_testing.cli --skip-mutation
+## Output
 
-# Re-run with existing triage too (jump straight to test generation)
-python3 -m agentic_testing.cli --skip-mutation --skip-triage
+Each run writes `.agentic_testing_cache/runs/<id>/`:
 
-# Dry run — preview everything without modifying files
-python3 -m agentic_testing.cli --dry-run
-```
+| File | Contents |
+|---|---|
+| `events.jsonl` | Every prompt, answer, tool call and gate result. |
+| `triage.json` | The verdict for each open mutant. |
+| `bug_reports.md` | The "is this intended?" questions. |
+| `accepted_tests.py` | The new tests. |
+| `outcomes.json` | The result of each test-writing attempt. |
+| `summary.txt` | Scores before and after, counts, and token use per model. |
+| `mutmut.log` | mutmut's own output. |
 
-### Mutahunter (LLM-powered, semantic)
+`.agentic_testing_cache/history.jsonl` gets one line per run, and `stats` reads it. `triage_cache.json` stores triage answers, so an unchanged mutant is never asked about twice.
 
-```bash
-# Full run with mutahunter mutations
-python3 -m agentic_testing.cli --mutation-engine mutahunter
-
-# Auto mode with mutahunter
-python3 -m agentic_testing.cli --mutation-engine mutahunter --auto
-
-# Limit + skip mutation step (use cached mutahunter results)
-python3 -m agentic_testing.cli --mutation-engine mutahunter --skip-mutation --limit 10 --auto
-
-# Custom source/test files
-python3 -m agentic_testing.cli --mutation-engine mutahunter --source-file my_module.py --test-file test_my_module.py
-```
-
-## CLI Options
-
-```bash
-python3 -m agentic_testing.cli [OPTIONS]
-
-Options:
-  --auto                    Auto mode: skip human approval, create PR at end
-  --dry-run                 Don't modify files or create PR
-  --limit N                 Process only first N mutants
-  --skip-mutation             Use existing mutation results
-  --skip-triage             Use existing triage results
-  --mutation-engine ENGINE  mutmut (rule-based) or mutahunter (LLM-powered)
-  --source-file FILE        Source file to mutate (default: cat_finder.py)
-  --test-file FILE          Test file (default: test_cat_finder.py)
-```
-
-## Modes
-
-### Interactive Mode (Default)
-- Human approves each generated test before applying
-- Review test code and decide whether to apply
-- Safe for exploring and learning
-
-### Auto Mode (`--auto`)
-- No human approval needed
-- Automatically applies tests that pass verification
-- Creates PR with results at the end
-- Good for CI/CD pipelines
-
-## Architecture
+## Modules
 
 ```
-cli.py                  # Main entry point
-|-- run_mutmut.py       # Mutmut wrapper (skips print/logging mutations)
-|-- run_mutahunter.py   # Mutahunter wrapper (sets LITELLM_DROP_PARAMS for gpt-5 compat)
-|-- mutahunter_parser.py # Parse results, syntax-check mutants, test untested mutants
-|-- triage.py           # LLM triage (gpt-4o-mini)
-|-- agent_loop.py       # Main loop with bulk pre-filter and per-mutant processing
-|-- test_generator.py   # Generate tests via LLM (gpt-5-mini, full source context)
-|-- test_fixer.py       # Fix failed tests with full traceback (gpt-4o-mini)
-|-- error_extractor.py  # Parse pytest errors
-|-- test_applier.py     # Apply/remove tests (allows stdlib imports, blocks source imports)
-|-- verifier.py         # Verify mutants are killed
-|-- phase_logger.py     # Per-phase log file management
+cli.py            argument parsing; run / stats
+pipeline.py       the loop: mutate -> triage -> generate -> report -> PRs
+config.py         [tool.agentic_testing] settings
+mutation.py       mutmut 3 wrapper: run, results, show, stats
+source_context.py ast helpers: function source, real line numbers, the cosmetic rule, diff mode
+triage.py         rule + LLM triage, schema, cache, verdict consistency check
+generator.py      the tool-using loop (try_test / report_bug / give_up)
+verify.py         the gates, and the test-file guard
+lint.py           static checks on a generated test
+edit.py           ast-based insertion of a test
+llm.py            OpenAI client: structured output, tool calls, token use
+reporting.py      bug questions, summary, history, PR comment
+github.py         PRs, issues and comments through git worktree + gh
+runlog.py         the per-run directory
+hints/            notes per repository that the code itself doesn't show
+tests/            unit tests, and integration tests that run real mutmut
 ```
 
-## LLM Models
+Run the package's own tests with `uv run pytest agentic_testing/tests`. These tests use a scripted fake LLM, so they need no API key.
 
-| Component | Model | Why |
-|-----------|-------|-----|
-| Triage | gpt-4o-mini | Simple yes/no classification, cost-effective |
-| Test generation | gpt-5-mini | Hardest task, needs to write correct mock-heavy tests |
-| Test fixer | gpt-4o-mini | Understands errors + code, cost-effective for iteration |
-| Mutahunter | gpt-5-mini | Mutation generation (via LITELLM_DROP_PARAMS=true) |
+## Background
 
-Note: gpt-5-mini only supports temperature=1. The `LITELLM_DROP_PARAMS` env var is set when running mutahunter to drop unsupported parameters.
-
-## Pipeline Details
-
-### Mutant Parsing and Testing
-
-The mutahunter parser (`mutahunter_parser.py`):
-1. Reads mutant files from `logs/_latest/mutants/`
-2. Parses `debug.log` for killed/survived status (matches "Mutant killed"/"Mutant survived" lines)
-3. **Syntax-checks** each mutant file with `compile()` -- deletes invalid ones from disk
-4. **Tests untested mutants** against the current test suite (handles incomplete mutahunter runs)
-5. Returns only genuine survivors for triage
-
-### Bulk Pre-Filter
-
-Before the main loop starts, all mutants are checked against existing tests in bulk. This:
-- Eliminates stale mutants that the current test suite already kills
-- Warns if ALL mutants are already killed (stale mutant list)
-- Re-checks during the loop in case a newly written test kills later mutants
-
-### Self-Correcting Iteration
-
-When a generated test fails verification:
-1. Extract full traceback from pytest output
-2. Pass traceback + test code + source to LLM fixer
-3. LLM generates fixed test
-4. Apply and verify again
-5. Repeat up to 5 times, then roll back
-
-### Test Applier Rules
-
-- Stdlib imports (`import threading`, `from uuid import UUID`, etc.) are **allowed** inside test methods
-- `import cat_finder` is **allowed** (for accessing `cat_finder.main()`, etc.)
-- `from cat_finder import ...` is **blocked** (should be at top of file where hardware mocks are set up)
-
-### Summary Output
-
-The loop tracks all outcome types:
-- **Already killed**: Mutant killed by existing tests (pre-filter or during loop)
-- **New tests written**: Successfully generated and verified tests
-- **Verification failed**: Test generation failed after max attempts (rolled back)
-- **Effective kill rate**: (success + already_killed) / total
-
-## Mutation Engines Comparison
-
-| Feature | mutmut | mutahunter |
-|---------|--------|------------|
-| **Speed** | Fast (seconds) | Slower (minutes) |
-| **Mutations** | Rule-based (syntax) | LLM-powered (semantic) |
-| **Setup** | Simple | Requires Python 3.11 + fix |
-| **Cost** | Free | ~$0.01-0.05 per file |
-| **Use Case** | Quick iteration | Realistic bugs |
-
-## Troubleshooting
-
-**Tests failing after generation?**
-- The self-correction loop should fix most issues automatically (up to 5 attempts)
-- Use `--dry-run` to preview without applying changes
-
-**No mutants found?**
-- Ensure tests are passing first: `pytest test_cat_finder.py`
-- Check `.agentic_testing_cache/mutmut_results.txt` for mutation results
-
-**LLM errors?**
-- Verify `OPENAI_API_KEY` is set correctly in `.env`
-- Check API rate limits and quotas
-
-## References
-
-- [Meta's ACH Paper](https://engineering.fb.com/2025/02/05/security/revolutionizing-software-testing-llm-powered-bug-catchers-meta-ach/)
-- [mutmut Documentation](https://github.com/boxed/mutmut)
-- [mutahunter Documentation](https://github.com/codeintegrity-ai/mutahunter)
+This follows Meta's mutation-guided test generation, ACH ([paper](https://arxiv.org/abs/2501.12862)). It adds two ideas from their later JiT catching work ([paper](https://arxiv.org/abs/2601.22832)): diff-scoped runs, and asking engineers a yes/no question about a behavior change instead of handing them test code.
