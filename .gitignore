@@ -20,3 +20,5 @@ logs/
 
 # Separate website repo temporarily nested here; do not commit
 tylerbarron-dot-com/
+# uv environment
+.venv/
