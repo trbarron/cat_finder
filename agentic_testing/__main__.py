@@ -1,9 +1,6 @@
-#!/usr/bin/env python3
-"""
-Run agentic testing as a module: python -m agentic_testing
-"""
+"""Keep existing python -m agentic_testing commands working."""
 
-from .cli import main
+from mutation_agent.cli import main
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

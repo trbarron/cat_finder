@@ -89,6 +89,19 @@ The script will:
 
 Stop with `Ctrl+C`.
 
+## Testing
+
+Run the detector tests on a laptop or in CI. The [standalone package](https://github.com/trbarron/mutation-agent/blob/ebfbfe53f0a99f51d6aa790b31b1332433893c2d/README.md) maintains the framework tests. The tests replace the camera, GPIO and AWS clients with mocks. The following commands work without an API key.
+
+```bash
+uv sync --locked
+uv run --locked pytest -q
+uv run --locked mutation-agent --no-llm
+uv run --locked mutation-agent --no-llm --diff-base origin/dev
+```
+
+The first mutation command measures the whole detector. The second checks functions changed since the merge base with `origin/dev`, as CI does for pull requests. For model-assisted triage and test generation, the [framework](agentic_testing/README.md) defaults to the Codex CLI with ChatGPT sign-in. The OpenAI API requires explicit selection. The [hardening playbook](agentic_testing/PLAYBOOK.md) includes a worked example, the remaining survivors and setup instructions for another repository.
+
 ## AWS Backend
 
 Detections land in two DynamoDB tables (`catData` for detection entries,

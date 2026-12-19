@@ -1,0 +1,42 @@
+[project]
+name = "cat-finder"
+version = "0.1.0"
+description = "Raspberry Pi cat detector (IMX500 camera)"
+requires-python = ">=3.12"
+# The Pi runs cat_finder.py with system Python and apt packages (picamera2,
+# pigpio). Nothing here is installed on the Pi: these groups are for
+# development and testing on a laptop or in CI.
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "numpy>=1.26",
+    "boto3>=1.34",
+    "python-dotenv>=1.0",
+    "mutation-agent",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+mutation-agent = { git = "https://github.com/trbarron/mutation-agent.git", rev = "ebfbfe53f0a99f51d6aa790b31b1332433893c2d" }
+
+[tool.pytest.ini_options]
+testpaths = ["test_cat_finder.py"]
+norecursedirs = ["mutants", ".mutation_agent_cache", ".agentic_testing_cache", ".claude"]
+
+[tool.mutmut]
+source_paths = ["cat_finder.py"]
+on_dependency_change = "rerun"
+pytest_add_cli_args_test_selection = ["test_cat_finder.py"]
+# Output-only statements: a mutant here changes what gets printed, never what
+# the program does. Skipping them at generation time is cheaper than asking an
+# LLM to triage hundreds of string mutants.
+do_not_mutate_patterns = ['^\s*print\(', '^\s*(logger|logging)\.\w+\(']
+
+[tool.mutation_agent]
+test_file = "test_cat_finder.py"
+base_branch = "dev"
+hints_file = "agentic_testing/hints/cat_finder.md"
