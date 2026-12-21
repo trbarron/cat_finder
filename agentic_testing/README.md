@@ -8,7 +8,7 @@ This repository pins [Mutation Agent](https://github.com/trbarron/mutation-agent
 uv sync --locked
 uv run --locked pytest -q
 uv run --locked mutation-agent --no-llm
-uv run --locked mutation-agent --no-llm --diff-base origin/dev
+uv run --locked mutation-agent --no-llm --diff-base origin/main
 uv run --locked mutation-agent stats
 ```
 

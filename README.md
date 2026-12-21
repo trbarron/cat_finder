@@ -96,10 +96,10 @@ Run the detector tests on a laptop or in CI. The [standalone package](https://gi
 uv sync --locked
 uv run --locked pytest -q
 uv run --locked mutation-agent --no-llm
-uv run --locked mutation-agent --no-llm --diff-base origin/dev
+uv run --locked mutation-agent --no-llm --diff-base origin/main
 ```
 
-The first mutation command measures the whole detector. The second checks functions changed since the merge base with `origin/dev`, as CI does for pull requests. For model-assisted triage and test generation, the [framework](agentic_testing/README.md) defaults to the Codex CLI with ChatGPT sign-in. The OpenAI API requires explicit selection. The [hardening playbook](agentic_testing/PLAYBOOK.md) includes a worked example, the remaining survivors and setup instructions for another repository.
+The first mutation command measures the whole detector. The second checks functions changed since the merge base with `origin/main`, as CI does for pull requests. For model-assisted triage and test generation, the [framework](agentic_testing/README.md) defaults to the Codex CLI with ChatGPT sign-in. The OpenAI API requires explicit selection. The [hardening playbook](agentic_testing/PLAYBOOK.md) includes a worked example, the remaining survivors and setup instructions for another repository.
 
 ## AWS Backend
 
