@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import boto3
@@ -8,25 +9,45 @@ from boto3.dynamodb.conditions import Key
 logger = logging.getLogger()
 logger.setLevel(logging.WARNING)
 
-# Each detection entry represents ~43 seconds of work
+# Fallback for legacy detection entries that don't record duration_seconds
 SECONDS_PER_ENTRY = 43
 
 # How recently a detection must have occurred for the cat to count as present
 PRESENCE_THRESHOLD = timedelta(minutes=3.75)
 
 MOUNTAIN_TZ = ZoneInfo("America/Denver")
+DATA_TABLE = os.environ.get('DYNAMODB_DATA_TABLE_NAME', 'catData')
 
-dynamodb = boto3.resource('dynamodb')
-table = dynamodb.Table('catData')
+_TABLE = None
 
 
-def query_todays_entries(today):
-    """Query today's entries (Timestamp and label only), following pagination."""
+def _get_table():
+    global _TABLE
+    if _TABLE is None:
+        dynamodb = boto3.resource('dynamodb')
+        _TABLE = dynamodb.Table(DATA_TABLE)
+    return _TABLE
+
+
+def entry_duration_seconds(entry):
+    """Return recorded duration_seconds for an entry, falling back to SECONDS_PER_ENTRY."""
+    duration = entry.get('duration_seconds')
+    return int(duration) if duration is not None else SECONDS_PER_ENTRY
+
+
+def query_todays_entries(today, table=None):
+    """Query today's entries (Timestamp, label, and duration_seconds), following pagination."""
+    if table is None:
+        table = _get_table()
     entries = []
     kwargs = {
         'KeyConditionExpression': Key('Date').eq(today),
-        'ProjectionExpression': '#ts, #lbl',
-        'ExpressionAttributeNames': {'#ts': 'Timestamp', '#lbl': 'label'},
+        'ProjectionExpression': '#ts, #lbl, #dur',
+        'ExpressionAttributeNames': {
+            '#ts': 'Timestamp',
+            '#lbl': 'label',
+            '#dur': 'duration_seconds',
+        },
     }
     while True:
         response = table.query(**kwargs)
@@ -42,19 +63,19 @@ def lambda_handler(event, context):
 
     entries = query_todays_entries(today)
 
-    # Count each cat explicitly. The Pi also writes label "none" entries
+    # Sum duration per cat explicitly. The Pi also writes label "none" entries
     # (dark image + button press); those are not work time for either cat.
-    tuni_entries = 0
-    checo_entries = 0
+    tuni_seconds = 0
+    checo_seconds = 0
     most_recent_ts = None
     most_recent_label = None
 
     for entry in entries:
         label = entry.get('label')
         if label == 'tuni':
-            tuni_entries += 1
+            tuni_seconds += entry_duration_seconds(entry)
         elif label == 'checo':
-            checo_entries += 1
+            checo_seconds += entry_duration_seconds(entry)
         else:
             continue
         ts = entry['Timestamp']
@@ -62,10 +83,9 @@ def lambda_handler(event, context):
             most_recent_ts = ts
             most_recent_label = label
 
-    cat_entries = tuni_entries + checo_entries
-    work_time_tuni = str(timedelta(seconds=tuni_entries * SECONDS_PER_ENTRY))
-    work_time_checo = str(timedelta(seconds=checo_entries * SECONDS_PER_ENTRY))
-    total_work_time = str(timedelta(seconds=cat_entries * SECONDS_PER_ENTRY))
+    work_time_tuni = str(timedelta(seconds=tuni_seconds))
+    work_time_checo = str(timedelta(seconds=checo_seconds))
+    total_work_time = str(timedelta(seconds=tuni_seconds + checo_seconds))
 
     is_present = False
     cat = None
