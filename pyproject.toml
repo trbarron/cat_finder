@@ -24,7 +24,7 @@ package = false
 mutation-agent = { git = "https://github.com/trbarron/mutation-agent.git", rev = "ebfbfe53f0a99f51d6aa790b31b1332433893c2d" }
 
 [tool.pytest.ini_options]
-testpaths = ["test_cat_finder.py"]
+testpaths = ["test_cat_finder.py", "lambda"]
 norecursedirs = ["mutants", ".mutation_agent_cache", ".agentic_testing_cache", ".claude"]
 
 [tool.mutmut]

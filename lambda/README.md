@@ -1,15 +1,15 @@
 # Lambda Functions
 
 AWS Lambda functions that serve cat detection data to the website
-(tylerbarron.com cat tracker). Deployment is currently manual (copy/paste
-into the Lambda console), so keep this directory in sync when editing
-either side.
+(tylerbarron.com cat tracker). Deploy with `./lambda/deploy.sh --profile <admin>`
+(or `--dry-run` first) to package each file as `lambda_function.py` and push it
+to AWS.
 
-> **Deployment status:** all four files match the code deployed in us-west-2
-> (`python3.12` / `arm64`) as of 2026-12-18, including module-scope `boto3`
-> client reuse, `checoRestEndpoint` `ProjectionExpression` + `WARNING` log
-> level, right-sized memory (`checoRestEndpointDetails` 512 MB, `getCatImage`
-> 256 MB), and the version-2 rollup (all 642 historical days migrated).
+> **Deployment status:** all four files match the code deployed in `us-west-2`
+> (`python3.12` / `arm64`) as of 2026-12-21, including dynamic `duration_seconds`
+> support (with `43` s fallback for historical rows), warm-container rollup
+> caching + `ProjectionExpression` on `checoRestEndpointDetails`, Mountain-Time
+> cutoff in `ChecoCleanUpDB`, and JSON headers in `getCatImage`.
 
 ## Deployment map
 
@@ -114,6 +114,8 @@ One ~1 KB item per day, independent of how busy the day was:
   "TotalEntries": 702,                       // every row, including "none"
   "CatCounts": {"tuni": 310, "checo": 380, "other": 0},
   "HourlyCatCounts": {"tuni": [0, ..., 0], "checo": [...], "other": [...]},  // 24 Mountain-Time hours
+  "CatSeconds": {"tuni": 12710, "checo": 15580, "other": 0},
+  "HourlyCatSeconds": {"tuni": [0, ..., 0], "checo": [...], "other": [...]},
   "ArchiveKey": "catdata-archive/2026/2026-09-30.json"
 }
 ```
@@ -158,11 +160,12 @@ Tests: `python3 -m pytest lambda/test_rollup.py`.
 
 ## Remaining known quirks
 
-- Work time assumes 43 s per entry while the Pi loop sleeps 41 s per cycle
-  (plus processing time).
-- The details endpoint scans the full `catData` and `catDataRollup` tables
-  on every request. With version-2 rollups that is ~1 KB per day of history
-  (about 275 KB for 2024-07 to 2026-09) plus up to two days of raw rows.
+- Historical rows and pre-duration v2 rollups without `duration_seconds` /
+  `CatSeconds` fall back to 43 s per entry; new Pi detections record actual
+  elapsed seconds.
+- `checo_rest_endpoint_details.py` caches the `catDataRollup` scan in warm
+  containers for 5 minutes (using a `ProjectionExpression`), so only cold starts
+  and periodic refreshes scan the summary table.
 - Version 1 of `checo_cleanup_db.py` (replaced 2026-10) deleted every
   scanned row inside its per-day loop, overwrote a day's rollup when late
   rows arrived, didn't paginate its scan, and stored raw entries in one item

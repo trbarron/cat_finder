@@ -1,10 +1,12 @@
 import io
 import os
+import signal
 import sys
+import tempfile
 import threading
 import unittest
 from datetime import datetime
-from unittest.mock import DEFAULT, MagicMock, PropertyMock, call, patch
+from unittest.mock import DEFAULT, MagicMock, call, patch
 
 import numpy as np
 from botocore.exceptions import ClientError, EndpointConnectionError
@@ -20,28 +22,39 @@ sys.modules['picamera2.devices.imx500.postprocess'] = MagicMock()
 sys.modules['picamera2.devices.imx500.postprocess'].softmax = lambda x: x
 
 from cat_finder import (
+    AWS_CONFIG,
+    BUTTON_GLITCH_FILTER_US,
+    CAMERA_BUFFER_COUNT,
+    CYCLE_SECONDS,
+    DARKNESS_THRESHOLD,
+    IMGS_DIR,
+    MAX_ENTRY_SECONDS,
+    REQUIRED_ENV_VARS,
     Classification,
-    get_label,
-    is_image_too_dark,
-    parse_classification_results,
+    TimestampedStream,
     add_to_data_dynamodb,
     add_to_url_dynamodb,
-    upload_to_s3,
-    process_detection,
     button_pressed,
-    REQUIRED_ENV_VARS,
-    TimestampedStream,
-    setup_output_streams,
-    load_settings,
-    create_aws_clients,
+    classify_request,
+    compute_duration_seconds,
     connect_gpio,
-    load_model,
+    create_aws_clients,
     create_camera,
+    get_label,
+    install_signal_handlers,
+    is_image_too_dark,
+    load_model,
+    load_settings,
+    parse_classification_results,
+    process_detection,
     register_button,
+    retry_pending_uploads,
+    run_button_capture,
+    run_detection_cycle,
+    save_and_upload_image,
+    setup_output_streams,
     start_camera,
-    run_cycle,
-    AWS_CONFIG,
-    DARKNESS_THRESHOLD,
+    upload_to_s3,
 )
 
 
@@ -68,49 +81,68 @@ class TestGetLabel(unittest.TestCase):
         self.assertEqual(get_label(self.labels, -1), "unknown")
 
     def test_index_equal_to_length_of_labels(self):
-        """Test that get_label returns 'unknown' when index is equal to the length of labels."""
         self.assertEqual(get_label(self.labels, len(self.labels)), 'unknown')
 
 
 class TestIsImageTooDark(unittest.TestCase):
     def test_dark_image(self):
         request = MagicMock()
-        # Create a dark image (mean brightness = 10)
         request.make_array.return_value = np.full((100, 100, 3), 10, dtype=np.uint8)
         self.assertTrue(is_image_too_dark(request, darkness_threshold=30))
         request.make_array.assert_called_once_with("main")
 
     def test_bright_image(self):
         request = MagicMock()
-        # Create a bright image (mean brightness = 150)
         request.make_array.return_value = np.full((100, 100, 3), 150, dtype=np.uint8)
         self.assertFalse(is_image_too_dark(request, darkness_threshold=30))
 
     def test_error_handling(self):
         request = MagicMock()
         request.make_array.side_effect = RuntimeError("camera error")
-        # Should return False (not dark) on error
         self.assertIs(is_image_too_dark(request), False)
 
     def test_image_at_darkness_threshold(self):
-        """Test that an image with average brightness equal to the darkness threshold is not considered too dark."""
         request = MagicMock()
-        # Create an image with mean brightness equal to the threshold (30)
         request.make_array.return_value = np.full((100, 100, 3), 30, dtype=np.uint8)
         self.assertFalse(is_image_too_dark(request))
 
     def test_image_just_below_threshold(self):
-        """Test that an image with average brightness just below the threshold is considered too dark.
-
-        This uses a constant image with mean brightness 25 and darkness_threshold=30.
-        The original implementation returns True for mean < threshold. A mutant that adds +10
-        to the mean would compute 35 and therefore return False, so this test will kill that mutant.
-        """
         request = MagicMock()
-        # Create an image with mean brightness = 25 (just below threshold 30)
         request.make_array.return_value = np.full((100, 100, 3), 25, dtype=np.uint8)
         self.assertTrue(is_image_too_dark(request, darkness_threshold=30))
 
+    def test_1d_array_supported(self):
+        request = MagicMock()
+        request.make_array.return_value = np.array([29], dtype=np.uint8)
+        self.assertTrue(is_image_too_dark(request, darkness_threshold=30))
+
+    def test_strided_sampling_uses_subgrid(self):
+        request = MagicMock()
+        # Only sampled indices [::8, ::8] are 0; all other pixels are 255 (2D and 3D).
+        for shape in ((16, 16), (16, 16, 3)):
+            with self.subTest(shape=shape):
+                img = np.full(shape, 255, dtype=np.uint8)
+                img[::8, ::8] = 0
+                request.make_array.return_value = img
+                self.assertTrue(is_image_too_dark(request, darkness_threshold=30))
+
+
+class TestComputeDurationSeconds(unittest.TestCase):
+    def test_none_returns_default(self):
+        self.assertEqual(compute_duration_seconds(None), CYCLE_SECONDS)
+        self.assertEqual(compute_duration_seconds(None, default=30), 30)
+
+    def test_rounds_elapsed(self):
+        self.assertEqual(compute_duration_seconds(41.4), 41)
+        self.assertEqual(compute_duration_seconds(41.6), 42)
+
+    def test_clamps_minimum_to_one(self):
+        self.assertEqual(compute_duration_seconds(0.0), 1)
+        self.assertEqual(compute_duration_seconds(-5.0), 1)
+
+    def test_clamps_maximum(self):
+        self.assertEqual(compute_duration_seconds(500.0), MAX_ENTRY_SECONDS)
+        self.assertEqual(compute_duration_seconds(95.0, max_seconds=90), 90)
 
 
 class TestParseClassificationResults(unittest.TestCase):
@@ -120,7 +152,6 @@ class TestParseClassificationResults(unittest.TestCase):
         intrinsics = MagicMock()
         intrinsics.softmax = False
 
-        # Simulate model output: 3 classes, class 1 has highest score
         output = np.array([[0.1, 0.8, 0.1]])
         imx500.get_outputs.return_value = [output]
 
@@ -181,58 +212,24 @@ class TestParseClassificationResults(unittest.TestCase):
         self.assertEqual(results[2].idx, 2)
         self.assertAlmostEqual(results[2].score, 0.2)
 
-    def test_with_softmax_enabled(self):
-        imx500 = MagicMock()
-        request = MagicMock()
-        intrinsics = MagicMock()
-        intrinsics.softmax = True
-
-        output = np.array([[0.1, 0.8, 0.1]])
-        imx500.get_outputs.return_value = [output]
-
-        results = parse_classification_results(imx500, request, intrinsics, [])
-        self.assertEqual(len(results), 3)
-        # softmax mock is identity, so results should be the same
-        self.assertEqual(results[0].idx, 1)
-        self.assertAlmostEqual(results[0].score, 0.8)
-
-    def test_parse_classification_results_returns_last_detections_when_np_outputs_is_none(self):
-        """Test that parse_classification_results returns last_detections when imx500.get_outputs returns None."""
-        imx500 = MagicMock()
-        request = MagicMock()
-        intrinsics = MagicMock()
-        last_detections = [Classification(1, 0.9), Classification(2, 0.8)]
-        imx500.get_outputs.return_value = None
-
-        results = parse_classification_results(imx500, request, intrinsics, last_detections)
-        self.assertEqual(results, last_detections)
-
     def test_softmax_applied_scores_sum_to_one(self):
-        """Ensure that when intrinsics.softmax is True the softmax function is applied
-        and the returned classification scores sum to 1 (probabilities).
-        This should pass for the original code (which applies softmax) and fail for
-        the mutant that inverts the condition and skips softmax when intrinsics.softmax is True.
-        """
         imx500 = MagicMock()
         request = MagicMock()
         intrinsics = MagicMock()
         intrinsics.softmax = True
 
-        # Use 3-class logits where softmax will produce probabilities summing to 1
         output = np.array([[2.0, 1.0, 0.1]])
         imx500.get_outputs.return_value = [output]
 
-        # Patch cat_finder.softmax to a real softmax implementation for this test
         with patch('cat_finder.softmax', new=lambda x: np.exp(x) / np.sum(np.exp(x))):
             results = parse_classification_results(imx500, request, intrinsics, [])
 
         self.assertEqual(len(results), 3)
-        total_score = sum(r.score for r in results)
-        # With softmax applied, the scores for all 3 classes should sum to 1.0
-        self.assertAlmostEqual(total_score, 1.0, places=6)
+        self.assertAlmostEqual(sum(r.score for r in results), 1.0, places=6)
+
 
 class TestAddToDataDynamodb(unittest.TestCase):
-    def test_correct_item_structure(self):
+    def test_correct_item_structure_without_duration(self):
         table = MagicMock()
         self.assertIs(add_to_data_dynamodb(table, "2025-01-15_12-30-00", "img.jpg", "checo", 95), True)
 
@@ -242,7 +239,24 @@ class TestAddToDataDynamodb(unittest.TestCase):
                 'Timestamp': '2025-01-15_12-30-00',
                 'image_name': 'img.jpg',
                 'label': 'checo',
-                'confidence': 95
+                'confidence': 95,
+            }
+        )
+
+    def test_includes_duration_seconds_when_provided(self):
+        table = MagicMock()
+        self.assertIs(
+            add_to_data_dynamodb(table, "2025-01-15_12-30-00", "img.jpg", "checo", 95, duration_seconds=41),
+            True,
+        )
+        table.put_item.assert_called_once_with(
+            Item={
+                'Date': '2025-01-15',
+                'Timestamp': '2025-01-15_12-30-00',
+                'image_name': 'img.jpg',
+                'label': 'checo',
+                'confidence': 95,
+                'duration_seconds': 41,
             }
         )
 
@@ -259,11 +273,8 @@ class TestAddToUrlDynamodb(unittest.TestCase):
         self.assertIs(add_to_url_dynamodb(table, "s3://bucket/img.jpg"), False)
 
     def test_static_key(self):
-        # The URL table holds a single "latest image" row, overwritten
-        # on each upload under the fixed key 'url'.
         table = MagicMock()
         self.assertIs(add_to_url_dynamodb(table, "https://bucket.s3.amazonaws.com/img.jpg"), True)
-
         table.put_item.assert_called_once()
         item = table.put_item.call_args[1]['Item']
         self.assertEqual(item['URL'], 'url')
@@ -274,7 +285,7 @@ class TestAddToUrlDynamodb(unittest.TestCase):
         add_to_url_dynamodb(table, "s3://bucket/first.jpg")
         add_to_url_dynamodb(table, "s3://bucket/second.jpg")
 
-        keys = [call[1]['Item']['URL'] for call in table.put_item.call_args_list]
+        keys = [c[1]['Item']['URL'] for c in table.put_item.call_args_list]
         self.assertEqual(keys, ['url', 'url'])
         self.assertEqual(table.put_item.call_args_list[1][1]['Item']['URL_value'], "s3://bucket/second.jpg")
 
@@ -301,6 +312,94 @@ class TestUploadToS3(unittest.TestCase):
         self.assertEqual(url, "https://my-bucket.s3.amazonaws.com/some_image.jpg")
 
 
+class TestSaveAndRetryUploads(unittest.TestCase):
+    @patch('cat_finder.os.path.exists', return_value=True)
+    @patch('cat_finder.os.remove')
+    @patch('cat_finder.os.makedirs')
+    def test_save_and_upload_deletes_on_success(self, makedirs, remove, exists):
+        request, s3, url_table = MagicMock(), MagicMock(), MagicMock()
+        url = save_and_upload_image(request, s3, url_table, "bucket", "a.jpg", imgs_dir="imgs")
+        path = os.path.join("imgs", "a.jpg")
+        makedirs.assert_called_once_with("imgs", exist_ok=True)
+        request.save.assert_called_once_with("main", path)
+        s3.upload_file.assert_called_once_with(path, "bucket", "a.jpg")
+        url_table.put_item.assert_called_once_with(
+            Item={'URL': 'url', 'URL_value': 'https://bucket.s3.amazonaws.com/a.jpg'}
+        )
+        exists.assert_called_once_with(path)
+        remove.assert_called_once_with(path)
+        self.assertEqual(url, "https://bucket.s3.amazonaws.com/a.jpg")
+
+    @patch('cat_finder.os.path.exists', return_value=True)
+    @patch('cat_finder.os.remove')
+    @patch('cat_finder.os.makedirs')
+    def test_save_and_upload_keeps_file_on_failure(self, makedirs, remove, exists):
+        request, s3, url_table = MagicMock(), MagicMock(), MagicMock()
+        s3.upload_file.side_effect = EndpointConnectionError(endpoint_url="https://x")
+        url = save_and_upload_image(request, s3, url_table, "bucket", "a.jpg", imgs_dir="imgs")
+        self.assertIsNone(url)
+        url_table.put_item.assert_not_called()
+        remove.assert_not_called()
+
+    def test_retry_pending_uploads_only_retries_jpgs_and_deletes_uploaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            open(os.path.join(tmp, ".DS_Store"), "wb").close()
+            os.mkdir(os.path.join(tmp, "000_subdir.jpg"))
+            open(os.path.join(tmp, "2026-01-01_00-00-01_a.jpg"), "wb").close()
+            open(os.path.join(tmp, "2026-01-01_00-00-02_b.jpg"), "wb").close()
+            s3 = MagicMock()
+
+            count = retry_pending_uploads(s3, "bucket", imgs_dir=tmp)
+
+            self.assertEqual(count, 2)
+            self.assertEqual(s3.upload_file.call_count, 2)
+            self.assertTrue(os.path.exists(os.path.join(tmp, ".DS_Store")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "2026-01-01_00-00-01_a.jpg")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "2026-01-01_00-00-02_b.jpg")))
+
+    def test_retry_pending_uploads_stops_on_first_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = os.path.join(tmp, "a.jpg")
+            p2 = os.path.join(tmp, "b.jpg")
+            open(p1, "wb").close()
+            open(p2, "wb").close()
+            s3 = MagicMock()
+            s3.upload_file.side_effect = EndpointConnectionError(endpoint_url="https://x")
+
+            count = retry_pending_uploads(s3, "bucket", imgs_dir=tmp)
+
+            self.assertEqual(count, 0)
+            s3.upload_file.assert_called_once_with(p1, "bucket", "a.jpg")
+            self.assertTrue(os.path.exists(p1))
+            self.assertTrue(os.path.exists(p2))
+
+    def test_retry_pending_uploads_missing_dir_returns_zero(self):
+        s3 = MagicMock()
+        self.assertEqual(retry_pending_uploads(s3, "bucket", imgs_dir="/nonexistent/cat_finder_dir"), 0)
+        s3.upload_file.assert_not_called()
+
+
+class TestClassifyRequest(unittest.TestCase):
+    def test_dark_frame_returns_none_label(self):
+        request = MagicMock()
+        request.make_array.return_value = np.full((16, 16, 3), 5, dtype=np.uint8)
+        self.assertEqual(classify_request(request, MagicMock(), MagicMock(), ["neither", "checo"], 30), ("none", 1.0))
+
+    def test_empty_outputs_returns_none_tuple(self):
+        request, imx500, intrinsics = MagicMock(), MagicMock(), MagicMock(softmax=False)
+        request.make_array.return_value = np.full((16, 16, 3), 150, dtype=np.uint8)
+        imx500.get_outputs.return_value = None
+        self.assertEqual(classify_request(request, imx500, intrinsics, ["neither", "checo"], 30), (None, 0.0))
+
+    def test_bright_frame_returns_top_label_and_score(self):
+        request, imx500, intrinsics = MagicMock(), MagicMock(), MagicMock(softmax=False)
+        request.make_array.return_value = np.full((16, 16, 3), 150, dtype=np.uint8)
+        imx500.get_outputs.return_value = [np.array([[0.05, 0.92, 0.03]])]
+        label, score = classify_request(request, imx500, intrinsics, ["neither", "checo", "tuni"], 30)
+        self.assertEqual(label, "checo")
+        self.assertAlmostEqual(score, 0.92)
+
+
 class TestProcessDetection(unittest.TestCase):
     def setUp(self):
         self.request = MagicMock()
@@ -313,16 +412,13 @@ class TestProcessDetection(unittest.TestCase):
         self.labels = ["neither", "checo", "tuni"]
 
     def test_dark_image_returns_none(self):
-        # Make image dark
         self.request.make_array.return_value = np.full((100, 100, 3), 5, dtype=np.uint8)
-
         result = process_detection(
             self.request, self.imx500, self.intrinsics,
             self.data_table, self.url_table, self.s3_client,
             self.labels, s3_bucket="bucket", darkness_threshold=30
         )
         self.assertEqual(result, "none")
-        # Not button triggered, so no DynamoDB write
         self.data_table.put_item.assert_not_called()
 
     @patch('cat_finder.os.path.exists', return_value=True)
@@ -330,7 +426,7 @@ class TestProcessDetection(unittest.TestCase):
     @patch('cat_finder.os.makedirs')
     def test_dark_image_button_triggered(self, mock_makedirs, mock_remove, mock_exists):
         self.request.make_array.return_value = np.full((100, 100, 3), 5, dtype=np.uint8)
-        self.s3_client.upload_file.return_value = None  # success (no exception)
+        self.s3_client.upload_file.return_value = None
 
         result = process_detection(
             self.request, self.imx500, self.intrinsics,
@@ -343,10 +439,8 @@ class TestProcessDetection(unittest.TestCase):
         self.url_table.put_item.assert_called_once()
         mock_remove.assert_called_once()
 
-    def test_consecutive_match(self):
-        # Bright image
+    def test_consecutive_match_records_duration(self):
         self.request.make_array.return_value = np.full((100, 100, 3), 150, dtype=np.uint8)
-        # A perfect classification is recorded as 100 percent.
         output = np.array([[0., 1., 0.]])
         self.imx500.get_outputs.return_value = [output]
 
@@ -354,16 +448,16 @@ class TestProcessDetection(unittest.TestCase):
             self.request, self.imx500, self.intrinsics,
             self.data_table, self.url_table, self.s3_client,
             self.labels, s3_bucket="bucket",
-            previous_label="checo", darkness_threshold=30
+            previous_label="checo", darkness_threshold=30, duration_seconds=44,
         )
         self.assertEqual(result, "checo")
-        # Consecutive match with >75% confidence should log to DynamoDB
         self.data_table.put_item.assert_called_once()
-        self.assertEqual(self.data_table.put_item.call_args.kwargs["Item"]["confidence"], 100)
+        item = self.data_table.put_item.call_args.kwargs["Item"]
+        self.assertEqual(item["confidence"], 100)
+        self.assertEqual(item["duration_seconds"], 44)
 
     def test_no_match_below_confidence(self):
         self.request.make_array.return_value = np.full((100, 100, 3), 150, dtype=np.uint8)
-        # Low confidence
         output = np.array([[0.4, 0.5, 0.1]])
         self.imx500.get_outputs.return_value = [output]
 
@@ -374,7 +468,6 @@ class TestProcessDetection(unittest.TestCase):
             previous_label="checo", darkness_threshold=30
         )
         self.assertEqual(result, "checo")
-        # Below 75% threshold, no DynamoDB write
         self.data_table.put_item.assert_not_called()
 
     def test_no_consecutive_match(self):
@@ -389,7 +482,6 @@ class TestProcessDetection(unittest.TestCase):
             previous_label="tuni", darkness_threshold=30
         )
         self.assertEqual(result, "checo")
-        # Different from previous_label, no DynamoDB write
         self.data_table.put_item.assert_not_called()
 
     @patch('cat_finder.os.path.exists', return_value=True)
@@ -410,13 +502,12 @@ class TestProcessDetection(unittest.TestCase):
             is_button_triggered=True, previous_label="checo", darkness_threshold=30
         )
         self.assertEqual(result, "checo")
-        # Image should NOT be deleted when upload fails
         mock_remove.assert_not_called()
         self.s3_client.upload_file.assert_called_once()
         self.url_table.put_item.assert_not_called()
 
     def test_exactly_75_percent_does_not_confirm_a_detection(self):
-        self.request.make_array.return_value = np.array([30])  # default darkness boundary
+        self.request.make_array.return_value = np.array([30])
         self.imx500.get_outputs.return_value = [np.array([[0.20, 0.75, 0.05]])]
         result = process_detection(
             self.request, self.imx500, self.intrinsics, self.data_table, self.url_table,
@@ -448,7 +539,6 @@ class TestProcessDetection(unittest.TestCase):
         stamp = "2026-04-09_07-08-03"
         name = f"{stamp}_frame.jpg"
         path = os.path.join("imgs", name)
-        # The same frame is dark at the device threshold, bright at the default.
         self.request.make_array.return_value = np.array([50])
         self.imx500.get_outputs.return_value = [np.array([[0.03, 0.91, 0.06]])]
         for threshold, label, confidence in [(69, "none", 100), (30, "checo", 91)]:
@@ -458,7 +548,7 @@ class TestProcessDetection(unittest.TestCase):
                 result = process_detection(
                     self.request, self.imx500, self.intrinsics, self.data_table, self.url_table,
                     self.s3_client, self.labels, s3_bucket="bucket", previous_label="checo",
-                    is_button_triggered=True, darkness_threshold=threshold,
+                    is_button_triggered=True, darkness_threshold=threshold, imgs_dir="imgs",
                 )
                 self.assertEqual(result, label)
                 self.data_table.put_item.assert_called_once_with(Item={
@@ -476,38 +566,15 @@ class TestProcessDetection(unittest.TestCase):
 
 
 class TestButtonPressed(unittest.TestCase):
-    def test_sets_flag_on_falling_edge(self):
-        flag = [False]
-        lock = threading.Lock()
-        button_pressed(flag, lock, gpio=17, level=0, tick=0)
-        self.assertTrue(flag[0])
+    def test_sets_event_on_falling_edge(self):
+        event = threading.Event()
+        button_pressed(event, gpio=17, level=0, tick=0)
+        self.assertTrue(event.is_set())
 
     def test_ignores_non_zero_level(self):
-        flag = [False]
-        lock = threading.Lock()
-        button_pressed(flag, lock, gpio=17, level=1, tick=0)
-        self.assertFalse(flag[0])
-
-    def test_thread_safety(self):
-        flag = [False]
-        lock = MagicMock()
-        button_pressed(flag, lock, gpio=17, level=0, tick=0)
-        lock.__enter__.assert_called()
-
-    def test_press_triggers_just_one_capture(self):
-        import cat_finder
-
-        pi, camera = MagicMock(), MagicMock()
-        pi.callback.side_effect = lambda pin, edge, callback: callback(pin, 0, 0)
-        with patch('cat_finder.setup_output_streams'), patch('cat_finder.load_settings', return_value=FULL_ENV), \
-             patch('cat_finder.boto3'), patch('cat_finder.pigpio.pi', return_value=pi), \
-             patch('cat_finder.load_model', return_value=(MagicMock(), MagicMock(), ["neither"])), \
-             patch('cat_finder.Picamera2', return_value=camera), \
-             patch('cat_finder.process_detection', return_value="neither") as detect, \
-             patch('cat_finder.time.sleep', side_effect=[None, KeyboardInterrupt]):
-            cat_finder.main()
-        self.assertEqual([c.kwargs['is_button_triggered'] for c in detect.call_args_list], [True, False])
-        self.assertEqual(camera.capture_request.return_value.release.call_count, 2)
+        event = threading.Event()
+        button_pressed(event, gpio=17, level=1, tick=0)
+        self.assertFalse(event.is_set())
 
 
 class TestProcessDetectionNeitherLabel(unittest.TestCase):
@@ -522,9 +589,7 @@ class TestProcessDetectionNeitherLabel(unittest.TestCase):
         self.labels = ["neither", "checo", "tuni"]
 
     def test_neither_label_not_logged(self):
-        """Even with consecutive match and high confidence, 'neither' should not be logged."""
         self.request.make_array.return_value = np.full((100, 100, 3), 150, dtype=np.uint8)
-        # Model returns high confidence for "neither" (index 0)
         output = np.array([[0.90, 0.05, 0.05]])
         self.imx500.get_outputs.return_value = [output]
 
@@ -538,9 +603,7 @@ class TestProcessDetectionNeitherLabel(unittest.TestCase):
         self.data_table.put_item.assert_not_called()
 
     def test_empty_results_returns_previous_label(self):
-        """When classification returns no results, previous_label is preserved."""
         self.request.make_array.return_value = np.full((100, 100, 3), 150, dtype=np.uint8)
-        # get_outputs returns None -> parse returns empty last_detections
         self.imx500.get_outputs.return_value = None
 
         result = process_detection(
@@ -553,7 +616,6 @@ class TestProcessDetectionNeitherLabel(unittest.TestCase):
         self.data_table.put_item.assert_not_called()
 
     def test_consecutive_match_no_button_logs_but_no_upload(self):
-        """Consecutive match without button press should log to DynamoDB but not upload to S3."""
         self.request.make_array.return_value = np.full((100, 100, 3), 150, dtype=np.uint8)
         output = np.array([[0.05, 0.90, 0.05]])
         self.imx500.get_outputs.return_value = [output]
@@ -565,25 +627,32 @@ class TestProcessDetectionNeitherLabel(unittest.TestCase):
             is_button_triggered=False, previous_label="checo", darkness_threshold=30
         )
         self.assertEqual(result, "checo")
-        # Should log to data table
         self.data_table.put_item.assert_called_once()
-        # Should NOT upload or log URL
         self.s3_client.upload_file.assert_not_called()
         self.url_table.put_item.assert_not_called()
 
 
+FULL_ENV = {
+    'AWS_ACCESS_KEY_ID': 'key',
+    'AWS_SECRET_ACCESS_KEY': 'secret',
+    'AWS_REGION': 'us-east-1',
+    'DYNAMODB_DATA_TABLE_NAME': 'data',
+    'DYNAMODB_URL_TABLE_NAME': 'urls',
+    'S3_BUCKET_NAME': 'bucket',
+}
+
+
 class TestMainEnvValidation(unittest.TestCase):
     def _env_with_mutmut(self, env_dict):
-        """Preserve MUTANT_UNDER_TEST if set (needed for mutation testing)."""
         mutant = os.environ.get('MUTANT_UNDER_TEST')
         if mutant is not None:
             env_dict['MUTANT_UNDER_TEST'] = mutant
         return env_dict
 
+    @patch('cat_finder.install_signal_handlers')
     @patch('cat_finder.load_dotenv')
     @patch('cat_finder.boto3')
-    def test_missing_env_vars_exits(self, mock_boto3, mock_dotenv):
-        """main() should sys.exit when required env vars are missing."""
+    def test_missing_env_vars_exits(self, mock_boto3, mock_dotenv, mock_sig):
         from cat_finder import main
         with patch.dict('os.environ', self._env_with_mutmut({}), clear=True):
             with self.assertRaises(SystemExit) as ctx:
@@ -592,10 +661,10 @@ class TestMainEnvValidation(unittest.TestCase):
             for var in REQUIRED_ENV_VARS:
                 self.assertIn(var, error_msg)
 
+    @patch('cat_finder.install_signal_handlers')
     @patch('cat_finder.load_dotenv')
     @patch('cat_finder.boto3')
-    def test_partial_env_vars_exits(self, mock_boto3, mock_dotenv):
-        """main() should exit listing only the missing vars."""
+    def test_partial_env_vars_exits(self, mock_boto3, mock_dotenv, mock_sig):
         from cat_finder import main
         partial_env = self._env_with_mutmut({
             'AWS_ACCESS_KEY_ID': 'key',
@@ -609,16 +678,6 @@ class TestMainEnvValidation(unittest.TestCase):
             self.assertIn('DYNAMODB_DATA_TABLE_NAME', error_msg)
             self.assertIn('S3_BUCKET_NAME', error_msg)
             self.assertNotIn('AWS_ACCESS_KEY_ID', error_msg)
-
-
-FULL_ENV = {
-    'AWS_ACCESS_KEY_ID': 'key',
-    'AWS_SECRET_ACCESS_KEY': 'secret',
-    'AWS_REGION': 'us-east-1',
-    'DYNAMODB_DATA_TABLE_NAME': 'data',
-    'DYNAMODB_URL_TABLE_NAME': 'urls',
-    'S3_BUCKET_NAME': 'bucket',
-}
 
 
 class TestTimestampedStream(unittest.TestCase):
@@ -635,7 +694,6 @@ class TestTimestampedStream(unittest.TestCase):
         self.assertRegex(self.write("a\nb\n"), rf"^{self.TIME}a\n{self.TIME}b\n$")
 
     def test_prefixes_only_at_line_start(self):
-        # A line written in pieces gets one prefix, like print() writing "text" then "\n".
         self.assertRegex(self.write("ab", "cd", "\n"), rf"^{self.TIME}abcd\n$")
 
     def test_empty_lines_get_no_prefix(self):
@@ -643,7 +701,7 @@ class TestTimestampedStream(unittest.TestCase):
 
     def test_progress_bar_redraw_stays_on_one_line(self):
         out = self.write("10%\r", "20%\r")
-        self.assertEqual(out.count(":"), 2)  # one timestamp (HH:MM:SS) only
+        self.assertEqual(out.count(":"), 2)
         self.assertTrue(out.endswith("10%\r20%\r"))
 
     def test_passes_other_attributes_through(self):
@@ -723,12 +781,13 @@ class TestCreateAwsClients(unittest.TestCase):
 
 class TestConnectGpio(unittest.TestCase):
     @patch('cat_finder.pigpio')
-    def test_sets_up_button_pin_with_pull_up(self, mock_pigpio):
+    def test_sets_up_button_pin_with_pull_up_and_debounce(self, mock_pigpio):
         pi = mock_pigpio.pi.return_value
         pi.connected = True
         self.assertIs(connect_gpio(17), pi)
         pi.set_mode.assert_called_once_with(17, mock_pigpio.INPUT)
         pi.set_pull_up_down.assert_called_once_with(17, mock_pigpio.PUD_UP)
+        pi.set_glitch_filter.assert_called_once_with(17, BUTTON_GLITCH_FILTER_US)
 
     @patch('cat_finder.pigpio')
     def test_exits_when_daemon_is_not_running(self, mock_pigpio):
@@ -768,7 +827,6 @@ class TestLoadModel(unittest.TestCase):
 
     @patch('cat_finder.IMX500')
     def test_reads_labels_file_when_network_has_none(self, mock_imx):
-        import tempfile
         mock_imx.return_value.network_intrinsics = MagicMock(task="classification", labels=None)
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
             f.write("neither\ncheco\ntuni\n")
@@ -786,7 +844,9 @@ class TestCamera(unittest.TestCase):
         intrinsics = MagicMock(inference_rate=30)
         picam2, config = create_camera(imx500, intrinsics)
         mock_picam.assert_called_once_with(1)
-        picam2.create_preview_configuration.assert_called_once_with(controls={"FrameRate": 30}, buffer_count=12)
+        picam2.create_preview_configuration.assert_called_once_with(
+            controls={"FrameRate": 30}, buffer_count=CAMERA_BUFFER_COUNT
+        )
         self.assertIs(config, picam2.create_preview_configuration.return_value)
 
     def test_start_camera_sets_aspect_ratio_only_when_asked(self):
@@ -800,98 +860,257 @@ class TestCamera(unittest.TestCase):
 
 class TestRegisterButton(unittest.TestCase):
     @patch('cat_finder.pigpio')
-    def test_falling_edge_sets_the_flag(self, mock_pigpio):
-        pi, flag = MagicMock(), [False]
-        register_button(pi, flag, threading.Lock(), button_pin=17)
+    def test_falling_edge_sets_the_event(self, mock_pigpio):
+        pi, event = MagicMock(), threading.Event()
+        register_button(pi, event, button_pin=17)
         pin, edge, callback = pi.callback.call_args[0]
         self.assertEqual((pin, edge), (17, mock_pigpio.FALLING_EDGE))
         callback(17, 1, 0)
-        self.assertFalse(flag[0])
+        self.assertFalse(event.is_set())
         callback(17, 0, 0)
-        self.assertTrue(flag[0])
+        self.assertTrue(event.is_set())
 
 
-class TestRunCycle(unittest.TestCase):
-    def setUp(self):
-        self.picam2 = MagicMock()
-        self.request = self.picam2.capture_request.return_value
-        self.lock = threading.Lock()
-        self.args = dict(imx500="imx", intrinsics="intr", data_table="data", url_table="urls",
-                         s3_client="s3", labels=["neither", "checo"], s3_bucket="bucket")
-
-    def call(self, flag, previous="tuni"):
-        a = self.args
-        return run_cycle(self.picam2, a["imx500"], a["intrinsics"], a["data_table"], a["url_table"], a["s3_client"],
-                         a["labels"], a["s3_bucket"], flag, self.lock, previous)
-
+class TestRunButtonCapture(unittest.TestCase):
     @patch('cat_finder.process_detection', return_value="checo")
-    def test_regular_cycle(self, mock_detect):
-        flag = [False]
-        self.assertEqual(self.call(flag), "checo")
+    def test_captures_with_button_flag_and_releases(self, mock_detect):
+        picam2 = MagicMock()
+        request = picam2.capture_request.return_value
+        result = run_button_capture(
+            picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket"
+        )
+        self.assertEqual(result, "checo")
         mock_detect.assert_called_once_with(
-            self.request, "imx", "intr", "data", "urls", "s3", ["neither", "checo"],
-            s3_bucket="bucket", is_button_triggered=False, previous_label="tuni", darkness_threshold=DARKNESS_THRESHOLD)
-        self.request.release.assert_called_once()
-        self.assertFalse(flag[0])
-
-    @patch('cat_finder.process_detection', return_value="checo")
-    def test_button_press_triggers_upload_and_clears_flag(self, mock_detect):
-        flag = [True]
-        self.assertEqual(self.call(flag), "checo")
-        mock_detect.assert_called_once_with(
-            self.request, "imx", "intr", "data", "urls", "s3", ["neither", "checo"],
-            s3_bucket="bucket", is_button_triggered=True, previous_label="tuni", darkness_threshold=69)
-        self.assertIs(flag[0], False)
+            request, "imx", "intr", "data", "urls", "s3", ["neither", "checo"],
+            s3_bucket="bucket", is_button_triggered=True,
+            previous_label=None, darkness_threshold=DARKNESS_THRESHOLD, imgs_dir=IMGS_DIR,
+        )
+        request.release.assert_called_once()
 
     @patch('cat_finder.process_detection', side_effect=RuntimeError("boom"))
-    def test_request_is_released_even_on_error(self, mock_detect):
-        flag = [True]
+    def test_releases_request_on_error(self, mock_detect):
+        picam2 = MagicMock()
         with self.assertRaises(RuntimeError):
-            self.call(flag)
-        self.assertTrue(flag[0])
-        self.assertFalse(self.lock.locked())
-        self.request.release.assert_called_once()
+            run_button_capture(picam2, "imx", "intr", "data", "urls", "s3", ["neither"], "bucket")
+        picam2.capture_request.return_value.release.assert_called_once()
 
+
+class TestRunDetectionCycle(unittest.TestCase):
+    def setUp(self):
+        self.picam2 = MagicMock()
+        self.req1 = MagicMock(name="req1")
+        self.req2 = MagicMock(name="req2")
+        self.picam2.capture_request.side_effect = [self.req1, self.req2]
+
+    @patch('cat_finder.time.sleep')
     @patch('cat_finder.process_detection', return_value="checo")
-    def test_holds_the_lock_while_processing(self, mock_detect):
-        held = []
-        mock_detect.side_effect = lambda *a, **k: held.append(self.lock.locked()) or "checo"
-        self.call([False])
-        self.assertEqual(held, [True])
-        self.assertFalse(self.lock.locked())
+    @patch('cat_finder.classify_request', return_value=("checo", 0.92))
+    def test_confident_cat_triggers_quick_confirmation(self, mock_classify, mock_detect, mock_sleep):
+        result = run_detection_cycle(
+            self.picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket",
+            duration_seconds=43, confirm_delay=1.5,
+        )
+        self.assertEqual(result, "checo")
+        mock_classify.assert_called_once_with(self.req1, "imx", "intr", ["neither", "checo"], DARKNESS_THRESHOLD)
+        self.req1.release.assert_called_once()
+        mock_sleep.assert_called_once_with(1.5)
+        mock_detect.assert_called_once_with(
+            self.req2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"],
+            s3_bucket="bucket", is_button_triggered=False,
+            previous_label="checo", darkness_threshold=DARKNESS_THRESHOLD,
+            duration_seconds=43, imgs_dir=IMGS_DIR,
+        )
+        self.req2.release.assert_called_once()
+
+    @patch('cat_finder.time.sleep')
+    @patch('cat_finder.process_detection')
+    @patch('cat_finder.classify_request')
+    def test_non_cat_or_low_confidence_skips_second_frame(self, mock_classify, mock_detect, mock_sleep):
+        for outcome in [("none", 1.0), ("neither", 0.99), (None, 0.0), ("checo", 0.75)]:
+            with self.subTest(outcome=outcome):
+                self.picam2.reset_mock()
+                self.req1.reset_mock()
+                self.picam2.capture_request.side_effect = [self.req1]
+                mock_classify.return_value = outcome
+                mock_detect.reset_mock()
+                mock_sleep.reset_mock()
+
+                result = run_detection_cycle(
+                    self.picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket"
+                )
+                self.assertEqual(result, outcome[0])
+                self.req1.release.assert_called_once()
+                mock_sleep.assert_not_called()
+                mock_detect.assert_not_called()
+
+    @patch('cat_finder.time.sleep')
+    @patch('cat_finder.process_detection', side_effect=RuntimeError("boom"))
+    @patch('cat_finder.classify_request', return_value=("checo", 0.95))
+    def test_releases_confirm_request_on_error(self, mock_classify, mock_detect, mock_sleep):
+        with self.assertRaises(RuntimeError):
+            run_detection_cycle(
+                self.picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket"
+            )
+        self.req1.release.assert_called_once()
+        self.req2.release.assert_called_once()
+
+
+class TestSignalHandlers(unittest.TestCase):
+    @patch('cat_finder.signal.signal')
+    def test_sigterm_raises_keyboard_interrupt(self, mock_signal):
+        install_signal_handlers()
+        sig, handler = mock_signal.call_args.args
+        self.assertEqual(sig, signal.SIGTERM)
+        with self.assertRaises(KeyboardInterrupt):
+            handler(signal.SIGTERM, None)
 
 
 class TestMainWiring(unittest.TestCase):
-    def test_wires_setup_into_the_loop(self):
+    def test_wires_setup_monotonic_timing_and_instant_button(self):
         import cat_finder
 
         picam2, pi = MagicMock(), MagicMock()
+        # Simulate:
+        #   t=100.0 -> scheduled cycle 1 (duration=41, next_tick=141.0)
+        #   t=102.0 -> wait(timeout=39.0) wakes early because button pressed at t=112.0
+        #   t=112.0 -> button capture runs (does not alter last_cycle_time/next_tick)
+        #   t=114.0 -> wait(timeout=27.0) finishes at t=141.0
+        #   t=141.0 -> scheduled cycle 2 (elapsed=41.0 -> duration=41)
+        #   t=143.0 -> wait(timeout=39.0) raises KeyboardInterrupt
+        times = iter([100.0, 100.0, 102.0, 112.0, 114.0, 141.0, 143.0])
+
+        event = threading.Event()
+        wait_timeouts = []
+
+        def fake_wait(timeout=None):
+            wait_timeouts.append(timeout)
+            if len(wait_timeouts) == 1:
+                event.set()
+                return True
+            if len(wait_timeouts) == 2:
+                return False
+            raise KeyboardInterrupt()
+
+        event.wait = fake_wait
+
         with patch.multiple(
             cat_finder,
-            setup_output_streams=DEFAULT, load_settings=DEFAULT, create_aws_clients=DEFAULT,
+            setup_output_streams=DEFAULT, install_signal_handlers=DEFAULT,
+            load_settings=DEFAULT, create_aws_clients=DEFAULT,
             connect_gpio=DEFAULT, load_model=DEFAULT, create_camera=DEFAULT,
-            register_button=DEFAULT, start_camera=DEFAULT, run_cycle=DEFAULT,
-        ) as mocks, patch('cat_finder.time.sleep', side_effect=[None, KeyboardInterrupt]) as sleep:
+            register_button=DEFAULT, start_camera=DEFAULT,
+            retry_pending_uploads=DEFAULT, run_detection_cycle=DEFAULT,
+            run_button_capture=DEFAULT,
+        ) as mocks, patch('cat_finder.threading.Event', return_value=event), \
+                patch('cat_finder.time.monotonic', side_effect=lambda: next(times)):
             mocks['load_settings'].return_value = FULL_ENV
             mocks['create_aws_clients'].return_value = ("data", "urls", "s3")
             mocks['connect_gpio'].return_value = pi
-            mocks['load_model'].return_value = ("imx", "intr", ["neither"])
+            mocks['load_model'].return_value = ("imx", "intr", ["neither", "checo"])
             mocks['create_camera'].return_value = (picam2, "config")
-            mocks['run_cycle'].side_effect = ["checo", "tuni"]
             cat_finder.main()
 
         mocks['setup_output_streams'].assert_called_once_with()
+        mocks['install_signal_handlers'].assert_called_once_with()
         mocks['create_aws_clients'].assert_called_once_with(FULL_ENV)
         mocks['create_camera'].assert_called_once_with("imx", "intr")
         mocks['start_camera'].assert_called_once_with(picam2, "config", "imx", "intr")
-        pi_arg, flag, lock = mocks['register_button'].call_args.args
-        self.assertIs(pi_arg, pi)
-        self.assertEqual(flag, [False])
-        args = (picam2, "imx", "intr", "data", "urls", "s3", ["neither"], "bucket", flag, lock)
-        self.assertEqual(mocks['run_cycle'].call_args_list, [call(*args, None), call(*args, "checo")])
-        self.assertEqual(sleep.call_args_list, [call(41), call(41)])
+        mocks['register_button'].assert_called_once_with(pi, event)
+        mocks['run_button_capture'].assert_called_once_with(
+            picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket"
+        )
+        self.assertEqual(mocks['run_detection_cycle'].call_args_list, [
+            call(picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket", duration_seconds=41),
+            call(picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket", duration_seconds=41),
+        ])
+        self.assertEqual(mocks['retry_pending_uploads'].call_args_list, [call("s3", "bucket"), call("s3", "bucket")])
+        self.assertEqual(wait_timeouts, [39.0, 27.0, 39.0])
         picam2.stop.assert_called_once()
         pi.stop.assert_called_once()
+
+    def test_jitter_preserves_phase_and_handles_subsecond_and_zero_remaining(self):
+        import cat_finder
+
+        picam2, pi = MagicMock(), MagicMock()
+        # t=100.0 -> cycle 1 (next_tick=141.0), finishes at 140.5 -> wait(0.5)
+        # t=142.0 (1s jitter) -> cycle 2 (elapsed=42.0, next_tick=182.0, NOT 183.0), finishes at 182.0 -> remaining=0.0 (no wait)
+        # t=182.0 -> cycle 3 (elapsed=40.0, next_tick=223.0), finishes at 183.0 -> wait(40.0) raises KeyboardInterrupt
+        times = iter([100.0, 100.0, 140.5, 142.0, 182.0, 182.0, 183.0])
+
+        event = threading.Event()
+        wait_timeouts = []
+
+        def fake_wait(timeout=None):
+            wait_timeouts.append(timeout)
+            if len(wait_timeouts) >= 2:
+                raise KeyboardInterrupt()
+            return False
+
+        event.wait = fake_wait
+
+        with patch.multiple(
+            cat_finder,
+            setup_output_streams=DEFAULT, install_signal_handlers=DEFAULT,
+            load_settings=DEFAULT, create_aws_clients=DEFAULT,
+            connect_gpio=DEFAULT, load_model=DEFAULT, create_camera=DEFAULT,
+            register_button=DEFAULT, start_camera=DEFAULT,
+            retry_pending_uploads=DEFAULT, run_detection_cycle=DEFAULT,
+            run_button_capture=DEFAULT,
+        ) as mocks, patch('cat_finder.threading.Event', return_value=event), \
+                patch('cat_finder.time.monotonic', side_effect=lambda: next(times)):
+            mocks['load_settings'].return_value = FULL_ENV
+            mocks['create_aws_clients'].return_value = ("data", "urls", "s3")
+            mocks['connect_gpio'].return_value = pi
+            mocks['load_model'].return_value = ("imx", "intr", ["neither", "checo"])
+            mocks['create_camera'].return_value = (picam2, "config")
+            cat_finder.main()
+
+        self.assertEqual(mocks['run_detection_cycle'].call_args_list, [
+            call(picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket", duration_seconds=41),
+            call(picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket", duration_seconds=42),
+            call(picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket", duration_seconds=40),
+        ])
+        self.assertEqual(wait_timeouts, [0.5, 40.0])
+
+    def test_slow_cycle_records_actual_elapsed_and_resets_schedule(self):
+        import cat_finder
+
+        picam2, pi = MagicMock(), MagicMock()
+        # Cycle 1 at t=100 finishes at t=182 (exact boundary: next_tick+41 == 182 == now) ->
+        # cycle 2 runs at t=182 with duration_seconds=82 and resets next_tick=223.
+        times = iter([100.0, 100.0, 182.0, 182.0, 184.0])
+
+        event = threading.Event()
+        wait_timeouts = []
+
+        def fake_wait(timeout=None):
+            wait_timeouts.append(timeout)
+            raise KeyboardInterrupt()
+
+        event.wait = fake_wait
+
+        with patch.multiple(
+            cat_finder,
+            setup_output_streams=DEFAULT, install_signal_handlers=DEFAULT,
+            load_settings=DEFAULT, create_aws_clients=DEFAULT,
+            connect_gpio=DEFAULT, load_model=DEFAULT, create_camera=DEFAULT,
+            register_button=DEFAULT, start_camera=DEFAULT,
+            retry_pending_uploads=DEFAULT, run_detection_cycle=DEFAULT,
+            run_button_capture=DEFAULT,
+        ) as mocks, patch('cat_finder.threading.Event', return_value=event), \
+                patch('cat_finder.time.monotonic', side_effect=lambda: next(times)):
+            mocks['load_settings'].return_value = FULL_ENV
+            mocks['create_aws_clients'].return_value = ("data", "urls", "s3")
+            mocks['connect_gpio'].return_value = pi
+            mocks['load_model'].return_value = ("imx", "intr", ["neither", "checo"])
+            mocks['create_camera'].return_value = (picam2, "config")
+            cat_finder.main()
+
+        self.assertEqual(mocks['run_detection_cycle'].call_args_list, [
+            call(picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket", duration_seconds=41),
+            call(picam2, "imx", "intr", "data", "urls", "s3", ["neither", "checo"], "bucket", duration_seconds=82),
+        ])
+        self.assertEqual(wait_timeouts, [39.0])
 
 
 if __name__ == "__main__":

@@ -1,20 +1,24 @@
 import json
+import os
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 import boto3
 from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
 
-SOURCE_TABLE = 'catData'
-SUMMARY_TABLE = 'catDataRollup'
+SOURCE_TABLE = os.environ.get('DYNAMODB_DATA_TABLE_NAME', 'catData')
+SUMMARY_TABLE = os.environ.get('DYNAMODB_ROLLUP_TABLE_NAME', 'catDataRollup')
 
 # Raw entries are archived to S3 as one JSON file per day; the rollup table
-# keeps only a small per-day summary (about 1 KB) for the details endpoint.
-ARCHIVE_BUCKET = 'catbucketimages'
-ARCHIVE_PREFIX = 'catdata-archive'
+# keeps only a small per-day summary (about 1-2 KB) for the details endpoint.
+ARCHIVE_BUCKET = os.environ.get('ARCHIVE_BUCKET', 'catbucketimages')
+ARCHIVE_PREFIX = os.environ.get('ARCHIVE_PREFIX', 'catdata-archive')
 
 ROLLUP_VERSION = 2
+SECONDS_PER_ENTRY = 43
+MOUNTAIN_TZ = ZoneInfo("America/Denver")
 
 CATS = ('tuni', 'checo')
 
@@ -52,6 +56,12 @@ def parse_timestamp(timestamp_str):
         except ValueError:
             continue
     return None
+
+
+def entry_duration_seconds(entry):
+    """Return recorded duration_seconds for an entry, falling back to SECONDS_PER_ENTRY."""
+    duration = entry.get('duration_seconds')
+    return int(duration) if duration is not None else SECONDS_PER_ENTRY
 
 
 def archive_key(date):
@@ -104,12 +114,14 @@ def merge_into_archive(s3, date, new_entries):
 def build_summary(date, entries):
     """Summarise one day's entries into the version-2 rollup item.
 
-    CatCounts and HourlyCatCounts count work entries per cat ('tuni',
-    'checo', or 'other' for pre-custom-model labels), skipping "no cat"
-    labels, exactly as the details endpoint counts raw entries.
+    CatCounts / HourlyCatCounts and CatSeconds / HourlyCatSeconds aggregate
+    work entries per cat ('tuni', 'checo', or 'other' for pre-custom-model
+    labels), skipping "no cat" labels, matching the details endpoint.
     """
     cat_counts = defaultdict(int)
-    hourly = {cat: [0] * 24 for cat in (*CATS, 'other')}
+    cat_seconds = defaultdict(int)
+    hourly_counts = {cat: [0] * 24 for cat in (*CATS, 'other')}
+    hourly_seconds = {cat: [0] * 24 for cat in (*CATS, 'other')}
     for entry in entries:
         timestamp = parse_timestamp(entry.get('Timestamp') or entry.get('Date') or '')
         if not timestamp:
@@ -118,14 +130,19 @@ def build_summary(date, entries):
         if label in NO_CAT_LABELS:
             continue
         cat_key = label if label in CATS else 'other'
+        secs = entry_duration_seconds(entry)
         cat_counts[cat_key] += 1
-        hourly[cat_key][timestamp.hour] += 1
+        cat_seconds[cat_key] += secs
+        hourly_counts[cat_key][timestamp.hour] += 1
+        hourly_seconds[cat_key][timestamp.hour] += secs
     return {
         'Date': date,
         'Version': ROLLUP_VERSION,
         'TotalEntries': len(entries),
         'CatCounts': {cat: cat_counts[cat] for cat in (*CATS, 'other')},
-        'HourlyCatCounts': hourly,
+        'HourlyCatCounts': hourly_counts,
+        'CatSeconds': {cat: cat_seconds[cat] for cat in (*CATS, 'other')},
+        'HourlyCatSeconds': hourly_seconds,
         'ArchiveKey': archive_key(date),
     }
 
@@ -147,8 +164,8 @@ def roll_up_day(s3, source_table, summary_table, date, day_rows):
 def lambda_handler(event, context):
     s3, source_table, summary_table = _get_clients()
 
-    # Keep yesterday and today in catData for the live endpoints
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).strftime('%Y-%m-%d')
+    # Keep Mountain-Time yesterday and today in catData for the live endpoints
+    cutoff = (datetime.now(MOUNTAIN_TZ) - timedelta(days=1)).strftime('%Y-%m-%d')
 
     rows_by_date = defaultdict(list)
     for row in scan_rows_before(source_table, cutoff):

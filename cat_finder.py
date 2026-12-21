@@ -4,6 +4,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 import os
 from datetime import datetime
+import signal
 import sys
 import time
 import uuid
@@ -21,6 +22,30 @@ AWS_CONFIG = Config(
     read_timeout=10,
     retries={"max_attempts": 3, "mode": "standard"},
 )
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+REQUIRED_ENV_VARS = [
+    'AWS_ACCESS_KEY_ID',
+    'AWS_SECRET_ACCESS_KEY',
+    'AWS_REGION',
+    'DYNAMODB_DATA_TABLE_NAME',
+    'DYNAMODB_URL_TABLE_NAME',
+    'S3_BUCKET_NAME',
+]
+
+DARKNESS_THRESHOLD = 69  # midpoint between lights on and off in the room
+BUTTON_PIN = 17
+BUTTON_GLITCH_FILTER_US = 50000  # 50 ms debounce in pigpiod
+MODEL_PATH = os.path.join(BASE_DIR, "network.rpk")
+LABELS_PATH = os.path.join(BASE_DIR, "labels.txt")
+IMGS_DIR = os.path.join(BASE_DIR, "imgs")
+CYCLE_SECONDS = 41
+MAX_ENTRY_SECONDS = 120
+CONFIRM_DELAY_SECONDS = 1.5
+CONFIDENCE_THRESHOLD = 0.75
+CAMERA_BUFFER_COUNT = 4
+
 
 class TimestampedStream:
     """Prefix each output line with the local time.
@@ -51,10 +76,12 @@ class TimestampedStream:
     def __getattr__(self, name):
         return getattr(self._stream, name)
 
+
 class Classification:
     def __init__(self, idx: int, score: float):
         self.idx = idx
         self.score = score
+
 
 def get_label(labels, idx: int) -> str:
     """Retrieve the label corresponding to the classification index."""
@@ -63,79 +90,86 @@ def get_label(labels, idx: int) -> str:
         return "unknown"
     return labels[idx]
 
+
 def is_image_too_dark(request, darkness_threshold=30):
     """
     Check if an image is too dark based on average pixel intensity.
-    
+
     Args:
         request: The camera request object containing the image
         darkness_threshold: Threshold below which the image is considered dark (0-255)
-        
+
     Returns:
         bool: True if the image is too dark, False otherwise
     """
     try:
-        # Get the image as a numpy array
         arr = request.make_array("main")
-        
-        # Calculate the average brightness (mean across all pixels and color channels)
-        avg_brightness = np.mean(arr)
-        
+        sample = arr[::8, ::8] if arr.ndim >= 2 else arr
+        avg_brightness = np.mean(sample)
         print(f"Average image brightness: {avg_brightness:.2f}")
-        
-        # Return True if the image is too dark
         return avg_brightness < darkness_threshold
     except Exception as e:
         print(f"Error checking image brightness: {e}")
         return False
+
 
 def parse_classification_results(imx500, request, intrinsics, last_detections):
     """Parse the output tensor into classification results."""
     np_outputs = imx500.get_outputs(request.get_metadata())
     if np_outputs is None:
         return last_detections
-    
+
     np_output = np_outputs[0].flatten()
-    
+
     if intrinsics.softmax:
         np_output = softmax(np_output)
-    
+
     array_size = np_output.size
     if array_size == 0:
         print("Warning: Empty output array")
         return last_detections
-    
+
     print(f"Original output shape: {np_outputs[0].shape}")
     print(f"Flattened output size: {array_size}")
-    
+
     num_top = min(3, array_size)
     top_indices = np.argsort(-np_output)[:num_top]
     print(f"Top indices: {top_indices}")
-    
+
     last_detections = [Classification(int(index), float(np_output[index])) for index in top_indices]
-    
+
     print(f"Number of top results: {num_top}")
-    print(f"Top scores: {[-np_output[i] for i in top_indices]}")
-    
+    print(f"Top scores: {[float(np_output[i]) for i in top_indices]}")
+
     return last_detections
 
-def add_to_data_dynamodb(dynamodb_table, timestamp, image_name, cat_label, cat_confidence):
+
+def compute_duration_seconds(elapsed, default=CYCLE_SECONDS, max_seconds=MAX_ENTRY_SECONDS):
+    """Clamp elapsed seconds to [1, max_seconds], falling back to default on the first cycle."""
+    if elapsed is None:
+        return default
+    return min(max(1, round(elapsed)), max_seconds)
+
+
+def add_to_data_dynamodb(dynamodb_table, timestamp, image_name, cat_label, cat_confidence, duration_seconds=None):
     date = timestamp.split('_')[0]
+    item = {
+        'Date': date,
+        'Timestamp': timestamp,
+        'image_name': image_name,
+        'label': cat_label,
+        'confidence': cat_confidence,
+    }
+    if duration_seconds is not None:
+        item['duration_seconds'] = int(duration_seconds)
     try:
-        dynamodb_table.put_item(
-            Item={
-                'Date': date,
-                'Timestamp': timestamp,
-                'image_name': image_name,
-                'label': cat_label,
-                'confidence': cat_confidence
-            }
-        )
+        dynamodb_table.put_item(Item=item)
     except (BotoCoreError, ClientError) as e:
         print(f"Error writing detection to DynamoDB: {e}")
         return False
-    print(f"Added entry to data DynamoDB: {timestamp}, {image_name}, {cat_label}, {cat_confidence}")
+    print(f"Added entry to data DynamoDB: {timestamp}, {image_name}, {cat_label}, {cat_confidence}, duration={duration_seconds}s")
     return True
+
 
 def add_to_url_dynamodb(dynamodb_table, s3_url):
     try:
@@ -151,6 +185,7 @@ def add_to_url_dynamodb(dynamodb_table, s3_url):
     print(f"Added entry to URL DynamoDB: {s3_url}")
     return True
 
+
 def upload_to_s3(s3_client, file_name, bucket, object_name=None):
     if object_name is None:
         object_name = os.path.basename(file_name)
@@ -165,87 +200,95 @@ def upload_to_s3(s3_client, file_name, bucket, object_name=None):
     s3_url = f"https://{bucket}.s3.amazonaws.com/{object_name}"
     return s3_url
 
-def button_pressed(button_pressed_flag, button_press_lock, gpio, level, tick):
+
+def save_and_upload_image(request, s3_client, url_table, s3_bucket, image_name, imgs_dir=IMGS_DIR):
+    """Save frame locally, upload to S3, update URL table, and remove local copy on success."""
+    dir_path = os.path.join(imgs_dir, image_name)
+    os.makedirs(os.path.dirname(dir_path), exist_ok=True)
+    request.save("main", dir_path)
+
+    s3_url = upload_to_s3(s3_client, dir_path, s3_bucket)
+    if s3_url:
+        add_to_url_dynamodb(url_table, s3_url)
+        if os.path.exists(dir_path):
+            os.remove(dir_path)
+            print(f"Image {dir_path} deleted.")
+    else:
+        print(f"S3 upload failed, keeping local image: {dir_path}")
+    return s3_url
+
+
+def retry_pending_uploads(s3_client, s3_bucket, imgs_dir=IMGS_DIR):
+    """Retry uploading any leftover local .jpg images from earlier S3 failures."""
+    if not os.path.isdir(imgs_dir):
+        return 0
+    uploaded = 0
+    for name in sorted(os.listdir(imgs_dir)):
+        if not name.endswith(".jpg"):
+            continue
+        file_path = os.path.join(imgs_dir, name)
+        if not os.path.isfile(file_path):
+            continue
+        if upload_to_s3(s3_client, file_path, s3_bucket):
+            if os.path.exists(file_path):
+                os.remove(file_path)
+            uploaded += 1
+        else:
+            break
+    return uploaded
+
+
+def button_pressed(button_event, gpio, level, tick):
     if level == 0:
-        with button_press_lock:
-            button_pressed_flag[0] = True
+        button_event.set()
         print("Button press detected")
 
-def process_detection(request, imx500, intrinsics, data_table, url_table, s3_client, labels, s3_bucket=None, is_button_triggered=False, previous_label=None, darkness_threshold=30):
+
+def classify_request(request, imx500, intrinsics, labels, darkness_threshold=DARKNESS_THRESHOLD):
+    """Return (label, confidence). Dark frames return ('none', 1.0); empty outputs return (None, 0.0)."""
     if is_image_too_dark(request, darkness_threshold):
         print("Image is too dark - classifying as 'none'")
-        current_datetime = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        image_name = f"{current_datetime}_{uuid.uuid4()}.jpg"
+        return "none", 1.0
 
-        # Record the "none" detection if button was pressed
-        if is_button_triggered:
-            add_to_data_dynamodb(data_table, current_datetime, image_name, "none", 100)
-
-            # Save and upload the dark image if button triggered
-            dir_path = os.path.join('imgs', image_name)
-            os.makedirs(os.path.dirname(dir_path), exist_ok=True)
-            request.save("main", dir_path)
-
-            s3_url = upload_to_s3(s3_client, dir_path, s3_bucket, image_name)
-            if s3_url:
-                add_to_url_dynamodb(url_table, s3_url)
-                if os.path.exists(dir_path):
-                    os.remove(dir_path)
-                    print(f"Image {dir_path} deleted.")
-            else:
-                print(f"S3 upload failed, keeping local image: {dir_path}")
-
-        return "none"
-
-    # Proceed with normal classification for images that aren't too dark
     results = parse_classification_results(imx500, request, intrinsics, [])
+    if not results:
+        return None, 0.0
+
+    top_result = results[0]
+    label = get_label(labels, top_result.idx)
+    confidence = top_result.score
+    print(f'Predicted class: {label} with confidence: {confidence:.2%}')
+    return label, confidence
+
+
+def process_detection(request, imx500, intrinsics, data_table, url_table, s3_client, labels,
+                      s3_bucket=None, is_button_triggered=False, previous_label=None,
+                      darkness_threshold=30, duration_seconds=None, imgs_dir=IMGS_DIR):
+    label, confidence = classify_request(request, imx500, intrinsics, labels, darkness_threshold)
 
     current_datetime = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     image_name = f"{current_datetime}_{uuid.uuid4()}.jpg"
 
-    if results:
-        top_result = results[0]
-        label = get_label(labels, top_result.idx)
-        confidence = top_result.score
+    if label == "none":
+        if is_button_triggered:
+            add_to_data_dynamodb(data_table, current_datetime, image_name, "none", 100)
+            save_and_upload_image(request, s3_client, url_table, s3_bucket, image_name, imgs_dir=imgs_dir)
+        return "none"
 
-        print(f'Predicted class: {label} with confidence: {confidence:.2%}')
-
-        if label == previous_label and confidence > 0.75 and label != 'neither':
+    if label is not None:
+        if label == previous_label and confidence > CONFIDENCE_THRESHOLD and label != 'neither':
             print(f"Consecutive detection confirmed: {label}")
-            add_to_data_dynamodb(data_table, current_datetime, image_name, label, int(confidence * 100))
+            add_to_data_dynamodb(
+                data_table, current_datetime, image_name, label, int(confidence * 100),
+                duration_seconds=duration_seconds,
+            )
 
         if is_button_triggered and label != 'neither':
             print(f"Button-triggered upload: {label}")
-            dir_path = os.path.join('imgs', image_name)
-            os.makedirs(os.path.dirname(dir_path), exist_ok=True)
-            request.save("main", dir_path)
-
-            s3_url = upload_to_s3(s3_client, dir_path, s3_bucket, image_name)
-            if s3_url:
-                add_to_url_dynamodb(url_table, s3_url)
-                if os.path.exists(dir_path):
-                    os.remove(dir_path)
-                    print(f"Image {dir_path} deleted.")
-            else:
-                print(f"S3 upload failed, keeping local image: {dir_path}")
+            save_and_upload_image(request, s3_client, url_table, s3_bucket, image_name, imgs_dir=imgs_dir)
 
         return label
     return previous_label
-
-REQUIRED_ENV_VARS = [
-    'AWS_ACCESS_KEY_ID',
-    'AWS_SECRET_ACCESS_KEY',
-    'AWS_REGION',
-    'DYNAMODB_DATA_TABLE_NAME',
-    'DYNAMODB_URL_TABLE_NAME',
-    'S3_BUCKET_NAME',
-]
-
-DARKNESS_THRESHOLD = 69  # midpoint between lights on and off in the room
-BUTTON_PIN = 17
-MODEL_PATH = "./network.rpk"
-LABELS_PATH = "./labels.txt"
-CYCLE_SECONDS = 41
 
 
 def setup_output_streams():
@@ -293,6 +336,7 @@ def connect_gpio(button_pin=BUTTON_PIN):
 
     pi.set_mode(button_pin, pigpio.INPUT)
     pi.set_pull_up_down(button_pin, pigpio.PUD_UP)
+    pi.set_glitch_filter(button_pin, BUTTON_GLITCH_FILTER_US)
     return pi
 
 
@@ -321,14 +365,18 @@ def create_camera(imx500, intrinsics):
     picam2 = Picamera2(imx500.camera_num)
     config = picam2.create_preview_configuration(
         controls={"FrameRate": intrinsics.inference_rate},
-        buffer_count=12
+        buffer_count=CAMERA_BUFFER_COUNT,
     )
     return picam2, config
 
 
-def register_button(pi, button_pressed_flag, button_press_lock, button_pin=BUTTON_PIN):
-    """Set button_pressed_flag[0] when the button is pressed (falling edge)."""
-    pi.callback(button_pin, pigpio.FALLING_EDGE, lambda gpio, level, tick: button_pressed(button_pressed_flag, button_press_lock, gpio, level, tick))
+def register_button(pi, button_event, button_pin=BUTTON_PIN):
+    """Signal button_event when the button is pressed (falling edge)."""
+    pi.callback(
+        button_pin,
+        pigpio.FALLING_EDGE,
+        lambda gpio, level, tick: button_pressed(button_event, gpio, level, tick),
+    )
 
 
 def start_camera(picam2, config, imx500, intrinsics):
@@ -338,35 +386,60 @@ def start_camera(picam2, config, imx500, intrinsics):
         imx500.set_auto_aspect_ratio()
 
 
-def run_cycle(picam2, imx500, intrinsics, data_table, url_table, s3_client, labels, s3_bucket,
-              button_pressed_flag, button_press_lock, previous_label, darkness_threshold=DARKNESS_THRESHOLD):
-    """Capture and classify one frame. Return the label to compare the next frame with.
-
-    A pending press requests an upload and is cleared after processing succeeds.
-    """
+def run_button_capture(picam2, imx500, intrinsics, data_table, url_table, s3_client, labels, s3_bucket,
+                       darkness_threshold=DARKNESS_THRESHOLD, imgs_dir=IMGS_DIR):
+    """Capture and upload a frame immediately in response to a button press."""
+    print("Processing button-triggered image")
     request = picam2.capture_request()
-
     try:
-        with button_press_lock:
-            triggered = button_pressed_flag[0]
-            if triggered:
-                print("Processing button-triggered image")
-            else:
-                print("Processing regular cycle image")
-            previous_label = process_detection(
-                request, imx500, intrinsics, data_table, url_table, s3_client, labels,
-                s3_bucket=s3_bucket, is_button_triggered=triggered,
-                previous_label=previous_label, darkness_threshold=darkness_threshold,
-            )
-            if triggered:
-                button_pressed_flag[0] = False
+        return process_detection(
+            request, imx500, intrinsics, data_table, url_table, s3_client, labels,
+            s3_bucket=s3_bucket, is_button_triggered=True,
+            previous_label=None, darkness_threshold=darkness_threshold, imgs_dir=imgs_dir,
+        )
     finally:
         request.release()
-    return previous_label
+
+
+def run_detection_cycle(picam2, imx500, intrinsics, data_table, url_table, s3_client, labels, s3_bucket,
+                        duration_seconds=CYCLE_SECONDS, darkness_threshold=DARKNESS_THRESHOLD,
+                        confirm_delay=CONFIRM_DELAY_SECONDS, imgs_dir=IMGS_DIR):
+    """Capture and classify one frame; on a confident cat hit, confirm with a quick second frame."""
+    print("Processing regular cycle image")
+    request = picam2.capture_request()
+    try:
+        label, confidence = classify_request(request, imx500, intrinsics, labels, darkness_threshold)
+    finally:
+        request.release()
+
+    if label is None or label in ("none", "neither") or confidence <= CONFIDENCE_THRESHOLD:
+        return label
+
+    time.sleep(confirm_delay)
+
+    confirm_request = picam2.capture_request()
+    try:
+        return process_detection(
+            confirm_request, imx500, intrinsics, data_table, url_table, s3_client, labels,
+            s3_bucket=s3_bucket, is_button_triggered=False,
+            previous_label=label, darkness_threshold=darkness_threshold,
+            duration_seconds=duration_seconds, imgs_dir=imgs_dir,
+        )
+    finally:
+        confirm_request.release()
+
+
+def install_signal_handlers():
+    """Convert SIGTERM into KeyboardInterrupt so the camera and GPIO stop cleanly."""
+    def _handle_sigterm(signum, frame):
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
 
 
 def main():
     setup_output_streams()
+    install_signal_handlers()
     settings = load_settings()
     s3_bucket = settings['S3_BUCKET_NAME']
     data_table, url_table, s3_client = create_aws_clients(settings)
@@ -375,25 +448,45 @@ def main():
     imx500, intrinsics, labels = load_model()
     picam2, config = create_camera(imx500, intrinsics)
 
-    button_pressed_flag = [False]
-    button_press_lock = threading.Lock()
-    previous_label = None
-
-    register_button(pi, button_pressed_flag, button_press_lock)
+    button_event = threading.Event()
+    register_button(pi, button_event)
     start_camera(picam2, config, imx500, intrinsics)
 
     print("Starting cat detection with darkness filter...")
+    last_cycle_time = None
+    next_tick = time.monotonic()
     try:
         while True:
-            previous_label = run_cycle(picam2, imx500, intrinsics, data_table, url_table, s3_client, labels, s3_bucket,
-                                       button_pressed_flag, button_press_lock, previous_label)
-            time.sleep(CYCLE_SECONDS)
+            now = time.monotonic()
+            if button_event.is_set():
+                button_event.clear()
+                run_button_capture(
+                    picam2, imx500, intrinsics, data_table, url_table,
+                    s3_client, labels, s3_bucket,
+                )
+            elif now >= next_tick:
+                elapsed = None if last_cycle_time is None else now - last_cycle_time
+                duration_seconds = compute_duration_seconds(elapsed)
+                last_cycle_time = now
+                next_tick += CYCLE_SECONDS
+                if next_tick <= now:
+                    next_tick = now + CYCLE_SECONDS
+                retry_pending_uploads(s3_client, s3_bucket)
+                run_detection_cycle(
+                    picam2, imx500, intrinsics, data_table, url_table,
+                    s3_client, labels, s3_bucket, duration_seconds=duration_seconds,
+                )
+
+            remaining = next_tick - time.monotonic()
+            if remaining > 0 and not button_event.is_set():
+                button_event.wait(timeout=remaining)
 
     except KeyboardInterrupt:
         print("Program stopped by user")
     finally:
         picam2.stop()
         pi.stop()
+
 
 if __name__ == "__main__":
     main()

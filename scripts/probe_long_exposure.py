@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Sweep IMX500 exposure/gain settings on the Pi and inspect brightness + inference.
+
+Temporarily pauses cat_finder.py (via /tmp/cat_finder.pause), captures sample
+frames across auto and manual long-exposure presets, prints real RGB brightness
+and IMX500 classification output, saves JPEGs under long_exposure_samples/,
+and restarts cat_finder.py automatically on exit.
+
+Usage (on the Pi):
+    python3 scripts/probe_long_exposure.py
+"""
+import argparse
+from datetime import datetime
+import os
+import signal
+import subprocess
+import sys
+import time
+import numpy as np
+
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO_DIR)
+
+import cat_finder  # noqa: E402
+
+PAUSE_FILE = "/tmp/cat_finder.pause"
+PROC_PATTERN = r"[p]ython.*[ /]cat_finder\.py$"
+
+
+PRESETS = [
+    ("01_baseline_auto", {"mode": "baseline"}),
+    ("02_auto_1fps", {"mode": "auto_low_fps", "max_frame_us": 1_000_000}),
+    ("03_manual_120ms_g6", {"mode": "manual", "exposure_us": 120_000, "gain": 6.0}),
+    ("04_manual_250ms_g8", {"mode": "manual", "exposure_us": 250_000, "gain": 8.0}),
+    ("05_manual_500ms_g8", {"mode": "manual", "exposure_us": 500_000, "gain": 8.0}),
+    ("06_manual_1000ms_g8", {"mode": "manual", "exposure_us": 1_000_000, "gain": 8.0}),
+    ("07_manual_1000ms_g16", {"mode": "manual", "exposure_us": 1_000_000, "gain": 16.0}),
+]
+
+
+def clamp(val, bounds):
+    lo, hi = bounds[0], bounds[1]
+    return max(lo, min(hi, val))
+
+
+def stop_cat_finder():
+    with open(PAUSE_FILE, "w") as f:
+        f.write(str(os.getpid()))
+    res = subprocess.run(["pgrep", "-f", PROC_PATTERN], capture_output=True, text=True)
+    pids = [int(p) for p in res.stdout.split() if p.isdigit()]
+    if not pids:
+        return False
+    print(f"Stopping cat_finder.py (PIDs: {pids}) for probe...")
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    for _ in range(10):
+        check = subprocess.run(["pgrep", "-f", PROC_PATTERN], capture_output=True)
+        if check.returncode != 0:
+            return True
+        time.sleep(1)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    time.sleep(1)
+    return True
+
+
+def resume_cat_finder(restart):
+    if os.path.exists(PAUSE_FILE):
+        os.remove(PAUSE_FILE)
+    if restart:
+        print("Restarting cat_finder.py via monitor_script.sh...")
+        subprocess.run([os.path.join(REPO_DIR, "monitor_script.sh")], check=False)
+
+
+def apply_and_capture(picam2, imx500, intrinsics, labels, name, spec, out_dir, settle_frames):
+    controls = picam2.camera_controls
+    exp_bounds = controls.get("ExposureTime", (100, 1_000_000))
+    gain_bounds = controls.get("AnalogueGain", (1.0, 16.0))
+    dur_bounds = controls.get("FrameDurationLimits", (33_333, 1_000_000))
+
+    mode = spec["mode"]
+    if mode == "baseline":
+        frame_us = int(clamp(round(1_000_000 / intrinsics.inference_rate), dur_bounds))
+        ctrl = {"AeEnable": True, "FrameDurationLimits": (frame_us, frame_us)}
+    elif mode == "auto_low_fps":
+        max_us = int(clamp(spec["max_frame_us"], dur_bounds))
+        min_us = int(clamp(33_333, dur_bounds))
+        ctrl = {"AeEnable": True, "FrameDurationLimits": (min(min_us, max_us), max_us)}
+    else:
+        exp_us = int(clamp(spec["exposure_us"], exp_bounds))
+        gain = float(clamp(spec["gain"], gain_bounds))
+        frame_us = int(clamp(max(exp_us + 20_000, 33_333), dur_bounds))
+        ctrl = {
+            "AeEnable": False,
+            "FrameDurationLimits": (frame_us, frame_us),
+            "ExposureTime": exp_us,
+            "AnalogueGain": gain,
+        }
+
+    picam2.set_controls(ctrl)
+    # Drain pipeline buffers (buffer_count + sensor latency) so the new controls take effect.
+    for _ in range(settle_frames):
+        req = picam2.capture_request()
+        req.release()
+
+    req = picam2.capture_request()
+    try:
+        meta = req.get_metadata()
+        arr = req.make_array("main")
+        sample = arr[::8, ::8]
+        raw_mean = float(np.mean(sample))
+        rgb_mean = float(np.mean(sample[..., :3])) if sample.ndim == 3 and sample.shape[2] >= 3 else raw_mean
+
+        np_outputs = imx500.get_outputs(meta)
+        top_str = "no-output"
+        if np_outputs is not None and np_outputs[0].size > 0:
+            vec = np_outputs[0].flatten()
+            if intrinsics.softmax:
+                vec = cat_finder.softmax(vec)
+            idx = int(np.argmax(vec))
+            top_str = f"{cat_finder.get_label(labels, idx)} ({float(vec[idx]):.1%})"
+
+        img_path = os.path.join(out_dir, f"{name}.jpg")
+        req.save("main", img_path)
+
+        actual_exp = meta.get("ExposureTime")
+        actual_gain = meta.get("AnalogueGain")
+        actual_lux = meta.get("Lux")
+        actual_dur = meta.get("FrameDuration")
+        print(
+            f"{name:22s} | exp={str(actual_exp):>8s}us gain={str(round(actual_gain, 2) if actual_gain is not None else None):>5s} "
+            f"dur={str(actual_dur):>8s}us lux={str(round(actual_lux, 2) if actual_lux is not None else None):>6s} | "
+            f"raw={raw_mean:6.2f} rgb={rgb_mean:6.2f} | pred={top_str}"
+        )
+    finally:
+        req.release()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Probe IMX500 long-exposure settings.")
+    parser.add_argument("--settle", type=int, default=6, help="Frames to discard after changing controls")
+    parser.add_argument("--no-restart", action="store_true", help="Do not stop/restart cat_finder.py")
+    args = parser.parse_args()
+
+    was_running = False if args.no_restart else stop_cat_finder()
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    out_dir = os.path.join(REPO_DIR, "long_exposure_samples", stamp)
+    os.makedirs(out_dir, exist_ok=True)
+
+    picam2 = None
+    try:
+        imx500, intrinsics, labels = cat_finder.load_model()
+        picam2, config = cat_finder.create_camera(imx500, intrinsics)
+        print(f"Network inference_rate: {intrinsics.inference_rate}, labels: {labels}")
+        for key in ("ExposureTime", "AnalogueGain", "FrameDurationLimits", "AeEnable", "AeExposureMode"):
+            if key in picam2.camera_controls:
+                print(f"  control {key}: {picam2.camera_controls[key]}")
+        cat_finder.start_camera(picam2, config, imx500, intrinsics)
+        # Wait briefly for first valid inference frame after firmware upload
+        time.sleep(2.0)
+        print("Live camera_controls after start:")
+        for key in ("ExposureTime", "AnalogueGain", "FrameDurationLimits", "AeEnable", "AeExposureMode"):
+            if key in picam2.camera_controls:
+                print(f"  control {key}: {picam2.camera_controls[key]}")
+
+        print(f"\nSaving samples to {out_dir}")
+        for name, spec in PRESETS:
+            apply_and_capture(picam2, imx500, intrinsics, labels, name, spec, out_dir, args.settle)
+    finally:
+        if picam2 is not None:
+            picam2.stop()
+        if not args.no_restart:
+            resume_cat_finder(was_running)
+
+
+if __name__ == "__main__":
+    main()

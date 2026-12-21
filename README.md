@@ -4,7 +4,7 @@ A Raspberry Pi IoT application that detects specific cats using the IMX500 AI ac
 
 ## How It Works
 
-The system continuously captures images using a Raspberry Pi camera with the IMX500 AI chip, which runs an on-device classification model. When a cat is detected with high confidence across two consecutive frames, the detection is logged to DynamoDB. A physical button can trigger image capture and upload to S3.
+The system continuously captures images using a Raspberry Pi camera with the IMX500 AI chip, which runs an on-device classification model. On each drift-free cycle (~41 s), a confident cat detection is verified with a quick 1.5 s confirmation frame and logged to DynamoDB along with the actual elapsed `duration_seconds` since the previous cycle. A physical button wakes the loop immediately to capture and upload a photo to S3.
 
 Images that are too dark (below a configurable brightness threshold) are automatically classified as "none" to avoid false positives.
 
@@ -46,8 +46,8 @@ pip install numpy boto3 python-dotenv
 1. Clone the repository:
 
 ```bash
-git clone https://github.com/your-user/cat-finder.git
-cd cat-finder/cat_finder
+git clone https://github.com/trbarron/cat_finder.git
+cd cat_finder
 ```
 
 2. Copy the example environment file and fill in your AWS credentials:
@@ -83,9 +83,8 @@ python cat_finder.py
 The script will:
 - Validate that all required environment variables are set
 - Initialize the camera and AI model
-- Continuously classify images every ~41 seconds
-- Log confirmed detections (same label twice in a row, >75% confidence) to DynamoDB
-- On button press, upload the captured image to S3
+- Run a monotonic ~41 s detection cadence and record actual elapsed `duration_seconds` per confirmed detection (verified via a 1.5 s follow-up frame, >75% confidence)
+- Wake immediately on button press to capture and upload the image to S3 (and retry any leftover failed uploads in `imgs/`)
 
 Stop with `Ctrl+C`.
 
@@ -107,8 +106,8 @@ The first mutation command measures the whole detector. The second checks functi
 Detections land in two DynamoDB tables (`catData` for detection entries,
 a URL table holding the latest S3 image URL). The `lambda/` directory
 contains the AWS Lambda functions that serve this data to the website —
-see [lambda/README.md](lambda/README.md). They are deployed manually via
-the Lambda console.
+see [lambda/README.md](lambda/README.md). Deploy them with
+`./lambda/deploy.sh --profile <admin>` (use `--dry-run` to preview).
 
 ### Auto-restart with cron
 

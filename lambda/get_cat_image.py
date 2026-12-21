@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import re
 import urllib.parse
 from datetime import datetime
@@ -7,10 +8,17 @@ import boto3
 from botocore.exceptions import ClientError
 
 TIMESTAMP_RE = re.compile(r'/(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})_')
+URL_TABLE = os.environ.get('DYNAMODB_URL_TABLE_NAME', 'catImageURL')
 
-dynamodb = boto3.resource('dynamodb')
-table = dynamodb.Table('catImageURL')
-s3 = boto3.client('s3')
+_CLIENTS = None
+
+
+def _get_clients():
+    global _CLIENTS
+    if _CLIENTS is None:
+        dynamodb = boto3.resource('dynamodb')
+        _CLIENTS = (dynamodb.Table(URL_TABLE), boto3.client('s3'))
+    return _CLIENTS
 
 
 def parse_timestamp(url):
@@ -22,6 +30,7 @@ def parse_timestamp(url):
 
 
 def lambda_handler(event, context):
+    table, s3 = _get_clients()
     try:
         response = table.get_item(Key={'URL': 'url'})
     except ClientError as e:
@@ -57,14 +66,14 @@ def lambda_handler(event, context):
         return {
             'statusCode': 200,
             'headers': {
-                'Content-Type': response['ContentType'],
+                'Content-Type': 'application/json',
             },
             'body': json.dumps({
                 'image': image_base64,
                 'contentType': response['ContentType'],
                 'timestamp': timestamp,
             }),
-            'isBase64Encoded': True,
+            'isBase64Encoded': False,
         }
     except ClientError as e:
         return {
