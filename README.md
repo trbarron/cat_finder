@@ -130,3 +130,10 @@ check alone reports as healthy.
 ```bash
 sudo cp catfinder.logrotate /etc/logrotate.d/catfinder
 ```
+
+### Low-Light / Night Training Data Collection
+
+See [docs/night_mode_and_retraining.md](docs/night_mode_and_retraining.md) for
+IMX500 long-exposure test results, how opt-in night sample collection
+(`COLLECT_NIGHT_SAMPLES=1`) works on `pi2`, and the retraining + adaptive Night
+Mode rollout plan.
