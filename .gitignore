@@ -26,3 +26,6 @@ tylerbarron-dot-com/
 long_exposure_samples/
 night_samples/
 day_neither_samples/
+training/.venv/
+training/data/
+training/runs/
