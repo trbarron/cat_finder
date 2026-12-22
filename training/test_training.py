@@ -19,6 +19,7 @@ from dataset_utils import (
     subsample_naps,
 )
 from model import CatClassifier, SoftmaxClassifier
+from review_labels import apply_batch_updates, filter_rows, undo_last_batch
 
 
 def make_row(fname, date, hour="10", label="checo", lighting="day", verified="false", auto_label=None):
@@ -106,6 +107,29 @@ class TestModel(unittest.TestCase):
         self.assertEqual(tuple(probs.shape), (2, 3))
         for row_sum in probs.sum(dim=1).tolist():
             self.assertAlmostEqual(row_sum, 1.0, places=5)
+
+
+class TestReviewLabels(unittest.TestCase):
+    def test_batch_update_and_undo_restore_previous_state(self):
+        rows = [
+            make_row("a.jpg", "2026-12-20", label="checo", auto_label="checo", verified="false"),
+            make_row("b.jpg", "2026-12-20", label="checo", auto_label="checo", verified="false"),
+        ]
+        history = []
+        applied = apply_batch_updates(rows, history, [
+            {"filename": "a.jpg", "label": "neither"},
+            {"filename": "b.jpg", "label": "checo"},
+        ])
+        self.assertEqual(applied, 2)
+        self.assertEqual(rows[0]["label"], "neither")
+        self.assertEqual(rows[0]["verified"], "true")
+        self.assertEqual(filter_rows(rows, "unverified"), [])
+
+        restored = undo_last_batch(rows, history)
+        self.assertEqual(restored, 2)
+        self.assertEqual(rows[0]["label"], "checo")
+        self.assertEqual(rows[0]["verified"], "false")
+        self.assertEqual(len(filter_rows(rows, "auto_checo")), 2)
 
 
 if __name__ == "__main__":
