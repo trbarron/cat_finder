@@ -40,6 +40,9 @@ uv run python train.py --note "day+night-v1"
 
 # Quick baseline before finishing manual label verification:
 uv run python train.py --allow-unverified --note "baseline-auto-labels"
+
+# Generate interactive HTML progression & dataset-readiness report:
+uv run python plot_progress.py
 ```
 
 ### 4. INT8 quantize (Sony MCT) & export for IMX500
