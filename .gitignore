@@ -24,3 +24,4 @@ tylerbarron-dot-com/
 # uv environment
 .venv/
 long_exposure_samples/
+night_samples/

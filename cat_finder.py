@@ -40,11 +40,17 @@ BUTTON_GLITCH_FILTER_US = 50000  # 50 ms debounce in pigpiod
 MODEL_PATH = os.path.join(BASE_DIR, "network.rpk")
 LABELS_PATH = os.path.join(BASE_DIR, "labels.txt")
 IMGS_DIR = os.path.join(BASE_DIR, "imgs")
+NIGHT_SAMPLES_DIR = os.path.join(BASE_DIR, "night_samples")
 CYCLE_SECONDS = 41
 MAX_ENTRY_SECONDS = 120
 CONFIRM_DELAY_SECONDS = 1.5
 CONFIDENCE_THRESHOLD = 0.75
 CAMERA_BUFFER_COUNT = 4
+NIGHT_SAMPLE_INTERVAL_SECONDS = 300
+NIGHT_SAMPLE_MAX_FILES = 1000
+NIGHT_EXPOSURE_US = 4_000_000
+NIGHT_GAIN = 16.0
+NIGHT_SETTLE_MAX_FRAMES = 8
 
 
 class TimestampedStream:
@@ -437,12 +443,80 @@ def install_signal_handlers():
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
 
+def _exposure_settled(meta, target_exp, target_gain):
+    actual_exp = meta.get("ExposureTime")
+    actual_gain = meta.get("AnalogueGain")
+    if actual_exp is None or actual_gain is None:
+        return False
+    exp_ok = abs(actual_exp - target_exp) <= max(5_000, 0.10 * target_exp)
+    gain_ok = abs(actual_gain - target_gain) <= max(0.5, 0.15 * target_gain)
+    return exp_ok and gain_ok
+
+
+def capture_night_sample(picam2, intrinsics, samples_dir=NIGHT_SAMPLES_DIR,
+                         max_files=NIGHT_SAMPLE_MAX_FILES, exposure_us=NIGHT_EXPOSURE_US,
+                         gain=NIGHT_GAIN, max_settle=NIGHT_SETTLE_MAX_FRAMES):
+    """Capture one long-exposure training frame while dark without writing to AWS."""
+    os.makedirs(samples_dir, exist_ok=True)
+    existing = sum(1 for name in os.listdir(samples_dir) if name.endswith(".jpg"))
+    if existing >= max_files:
+        return None
+
+    frame_us = exposure_us + 20_000
+    day_us = round(1_000_000 / intrinsics.inference_rate)
+    print(f"Capturing night training sample ({exposure_us // 1_000_000}s @ {gain}x)...")
+    try:
+        picam2.set_controls({
+            "AeEnable": False,
+            "FrameDurationLimits": (frame_us, frame_us),
+            "ExposureTime": exposure_us,
+            "AnalogueGain": gain,
+        })
+        for _ in range(max_settle):
+            req = picam2.capture_request()
+            try:
+                meta = req.get_metadata()
+            finally:
+                req.release()
+            if _exposure_settled(meta, exposure_us, gain):
+                break
+
+        req = picam2.capture_request()
+        try:
+            stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            out_path = os.path.join(samples_dir, f"{stamp}_exp{exposure_us // 1_000_000}s_g{int(gain)}.jpg")
+            req.save("main", out_path)
+            arr = req.make_array("main")
+            sample = arr[::8, ::8] if arr.ndim >= 2 else arr
+            rgb = sample[..., :3] if sample.ndim == 3 and sample.shape[2] >= 3 else sample
+            print(f"Saved night training sample: {out_path} (rgb={float(np.mean(rgb)):.2f})")
+            return out_path
+        finally:
+            req.release()
+    except Exception as e:
+        print(f"Error capturing night training sample: {e}")
+        return None
+    finally:
+        picam2.set_controls({
+            "AeEnable": True,
+            "FrameDurationLimits": (day_us, day_us),
+        })
+        for _ in range(CAMERA_BUFFER_COUNT):
+            req = picam2.capture_request()
+            req.release()
+
+
+def night_sample_collection_enabled():
+    return os.getenv("COLLECT_NIGHT_SAMPLES", "").strip().lower() in ("1", "true", "yes")
+
+
 def main():
     setup_output_streams()
     install_signal_handlers()
     settings = load_settings()
     s3_bucket = settings['S3_BUCKET_NAME']
     data_table, url_table, s3_client = create_aws_clients(settings)
+    collect_night = night_sample_collection_enabled()
 
     pi = connect_gpio()
     imx500, intrinsics, labels = load_model()
@@ -454,6 +528,7 @@ def main():
 
     print("Starting cat detection with darkness filter...")
     last_cycle_time = None
+    last_night_sample_time = None
     next_tick = time.monotonic()
     try:
         while True:
@@ -472,10 +547,15 @@ def main():
                 if next_tick <= now:
                     next_tick = now + CYCLE_SECONDS
                 retry_pending_uploads(s3_client, s3_bucket)
-                run_detection_cycle(
+                label = run_detection_cycle(
                     picam2, imx500, intrinsics, data_table, url_table,
                     s3_client, labels, s3_bucket, duration_seconds=duration_seconds,
                 )
+                if collect_night and label == "none":
+                    sample_now = time.monotonic()
+                    if last_night_sample_time is None or (sample_now - last_night_sample_time) >= NIGHT_SAMPLE_INTERVAL_SECONDS:
+                        capture_night_sample(picam2, intrinsics)
+                        last_night_sample_time = time.monotonic()
 
             remaining = next_tick - time.monotonic()
             if remaining > 0 and not button_event.is_set():
