@@ -1331,6 +1331,77 @@ class TestMainWiring(unittest.TestCase):
 
         mocks['capture_day_neither_sample'].assert_called_once_with(picam2)
 
+    def test_sd_notify_noop_without_socket_env(self):
+        import cat_finder
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NOTIFY_SOCKET", None)
+            self.assertFalse(cat_finder.sd_notify("READY=1"))
+
+    def test_sd_notify_sends_to_unix_datagram_socket(self):
+        import socket
+        import cat_finder
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = os.path.join(tmpdir, "notify.sock")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server:
+                server.bind(sock_path)
+                server.settimeout(1.0)
+                with patch.dict(os.environ, {"NOTIFY_SOCKET": sock_path}):
+                    self.assertTrue(cat_finder.sd_notify("WATCHDOG=1"))
+                self.assertEqual(server.recv(64), b"WATCHDOG=1")
+
+    def test_sd_notify_handles_abstract_socket_and_oserror(self):
+        import cat_finder
+
+        mock_sock = MagicMock()
+        mock_sock.__enter__.return_value = mock_sock
+        with patch.dict(os.environ, {"NOTIFY_SOCKET": "@systemd-test"}), \
+                patch("cat_finder.socket.socket", return_value=mock_sock):
+            self.assertTrue(cat_finder.sd_notify("READY=1"))
+            mock_sock.connect.assert_called_once_with("\0systemd-test")
+            mock_sock.sendall.assert_called_once_with(b"READY=1")
+
+        mock_sock.connect.side_effect = OSError("boom")
+        with patch.dict(os.environ, {"NOTIFY_SOCKET": "/nonexistent/notify.sock"}), \
+                patch("cat_finder.socket.socket", return_value=mock_sock):
+            self.assertFalse(cat_finder.sd_notify("WATCHDOG=1"))
+
+    def test_main_emits_systemd_ready_watchdog_and_stopping(self):
+        import cat_finder
+
+        picam2, pi = MagicMock(), MagicMock()
+        times = iter([100.0, 100.0, 101.0])
+        event = threading.Event()
+        event.wait = MagicMock(side_effect=KeyboardInterrupt())
+
+        with patch.multiple(
+            cat_finder,
+            setup_output_streams=DEFAULT, install_signal_handlers=DEFAULT,
+            load_settings=DEFAULT, create_aws_clients=DEFAULT,
+            night_sample_collection_enabled=DEFAULT,
+            day_neither_sample_collection_enabled=DEFAULT,
+            connect_gpio=DEFAULT, load_model=DEFAULT, create_camera=DEFAULT,
+            register_button=DEFAULT, start_camera=DEFAULT,
+            retry_pending_uploads=DEFAULT, run_detection_cycle=DEFAULT,
+            run_button_capture=DEFAULT, sd_notify=DEFAULT,
+        ) as mocks, patch('cat_finder.threading.Event', return_value=event), \
+                patch('cat_finder.time.monotonic', side_effect=lambda: next(times)):
+            mocks['load_settings'].return_value = FULL_ENV
+            mocks['night_sample_collection_enabled'].return_value = False
+            mocks['day_neither_sample_collection_enabled'].return_value = False
+            mocks['create_aws_clients'].return_value = ("data", "urls", "s3")
+            mocks['connect_gpio'].return_value = pi
+            mocks['load_model'].return_value = ("imx", "intr", ["neither", "checo"])
+            mocks['create_camera'].return_value = (picam2, "config")
+            mocks['run_detection_cycle'].return_value = "neither"
+            cat_finder.main()
+
+        self.assertEqual(
+            mocks['sd_notify'].call_args_list,
+            [call("READY=1"), call("WATCHDOG=1"), call("STOPPING=1")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -109,26 +109,26 @@ contains the AWS Lambda functions that serve this data to the website —
 see [lambda/README.md](lambda/README.md). Deploy them with
 `./lambda/deploy.sh --profile <admin>` (use `--dry-run` to preview).
 
-### Auto-restart with cron
+### Running as a systemd service
 
-Use `monitor_script.sh` to automatically restart the script if it stops:
+Install `catfinder.service` so `cat_finder.py` starts after `pigpiod` on boot,
+restarts on crashes, and uses systemd's native software watchdog
+(`Type=notify`, `WatchdogSec=600`):
 
 ```bash
-crontab -e
-# Add: */5 * * * * /path/to/monitor_script.sh
+sudo install -m 644 catfinder.service /etc/systemd/system/catfinder.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now catfinder.service
 ```
 
-The watchdog restarts the script when no process is running, and also when one
-is running but its log has not grown for 10 minutes — the camera pipeline can
-wedge inside the kernel, leaving the process alive but frozen, which a liveness
-check alone reports as healthy.
+`cat_finder.py` sends `READY=1` after camera startup and `WATCHDOG=1` after
+each detection cycle. If the camera pipeline wedges and stops emitting
+heartbeats for 10 minutes, systemd kills and restarts the service automatically.
 
-### Log rotation
-
-`cat_finder.log` grows without bound, so install the provided logrotate config:
+Logs go to `journald`:
 
 ```bash
-sudo cp catfinder.logrotate /etc/logrotate.d/catfinder
+journalctl -u catfinder -n 50 --no-pager
 ```
 
 ### Low-Light / Night Training Data Collection

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Sweep IMX500 exposure/gain settings on the Pi and inspect brightness + inference.
 
-Temporarily pauses cat_finder.py (via /tmp/cat_finder.pause), captures sample
+Temporarily stops catfinder.service (via systemctl), captures sample
 frames across auto and manual long-exposure presets (up to 8 s / 22x gain),
 waits for sensor metadata to match each preset, prints real RGB brightness and
 full IMX500 class scores, saves JPEGs under long_exposure_samples/, and
-restarts cat_finder.py automatically on exit.
+restarts catfinder.service automatically on exit.
 
 Usage (on the Pi):
     python3 scripts/probe_long_exposure.py
@@ -13,7 +13,6 @@ Usage (on the Pi):
 import argparse
 from datetime import datetime
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -24,8 +23,7 @@ sys.path.insert(0, REPO_DIR)
 
 import cat_finder  # noqa: E402
 
-PAUSE_FILE = "/tmp/cat_finder.pause"
-PROC_PATTERN = r"[p]ython.*[ /]cat_finder\.py$"
+SERVICE_NAME = "catfinder.service"
 
 
 PRESETS = [
@@ -47,43 +45,19 @@ def clamp(val, bounds):
     return max(lo, min(hi, val))
 
 
-def touch_pause():
-    with open(PAUSE_FILE, "w") as f:
-        f.write(str(os.getpid()))
-
-
 def stop_cat_finder():
-    touch_pause()
-    res = subprocess.run(["pgrep", "-f", PROC_PATTERN], capture_output=True, text=True)
-    pids = [int(p) for p in res.stdout.split() if p.isdigit()]
-    if not pids:
+    check = subprocess.run(["systemctl", "is-active", "--quiet", SERVICE_NAME])
+    if check.returncode != 0:
         return False
-    print(f"Stopping cat_finder.py (PIDs: {pids}) for probe...")
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    for _ in range(10):
-        check = subprocess.run(["pgrep", "-f", PROC_PATTERN], capture_output=True)
-        if check.returncode != 0:
-            return True
-        time.sleep(1)
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    time.sleep(1)
+    print(f"Stopping {SERVICE_NAME} for probe...")
+    subprocess.run(["sudo", "systemctl", "stop", SERVICE_NAME], check=True)
     return True
 
 
 def resume_cat_finder(restart):
-    if os.path.exists(PAUSE_FILE):
-        os.remove(PAUSE_FILE)
     if restart:
-        print("Restarting cat_finder.py via monitor_script.sh...")
-        subprocess.run([os.path.join(REPO_DIR, "monitor_script.sh")], check=False)
+        print(f"Restarting {SERVICE_NAME}...")
+        subprocess.run(["sudo", "systemctl", "start", SERVICE_NAME], check=False)
 
 
 def _metadata_matches(meta, target_exp, target_gain):
@@ -97,7 +71,6 @@ def _metadata_matches(meta, target_exp, target_gain):
 
 
 def apply_and_capture(picam2, imx500, intrinsics, labels, name, spec, out_dir, max_settle):
-    touch_pause()
     t0 = time.monotonic()
     controls = picam2.camera_controls
     exp_bounds = controls.get("ExposureTime", (100, 10_000_000))

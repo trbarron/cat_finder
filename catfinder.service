@@ -1,0 +1,25 @@
+# Install on pi2:
+#   sudo install -m 644 /home/admin/CatFinder/catfinder.service /etc/systemd/system/catfinder.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now catfinder.service
+[Unit]
+Description=CatFinder IMX500 AI camera detector
+After=pigpiod.service network-online.target
+Requires=pigpiod.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+User=admin
+Group=admin
+WorkingDirectory=/home/admin/CatFinder
+ExecStart=/usr/bin/python3 -u /home/admin/CatFinder/cat_finder.py
+WatchdogSec=600
+TimeoutStartSec=120
+TimeoutStopSec=15
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

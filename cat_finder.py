@@ -5,6 +5,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 import os
 from datetime import datetime
 import signal
+import socket
 import sys
 import time
 import uuid
@@ -446,6 +447,23 @@ def install_signal_handlers():
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
 
+def sd_notify(message: str) -> bool:
+    """Send a systemd sd_notify message if NOTIFY_SOCKET is set."""
+    addr = os.getenv("NOTIFY_SOCKET")
+    if not addr:
+        return False
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(addr)
+            sock.sendall(message.encode("utf-8"))
+        return True
+    except OSError as e:
+        print(f"Warning: systemd notify failed: {e}")
+        return False
+
+
 def _exposure_settled(meta, target_exp, target_gain):
     actual_exp = meta.get("ExposureTime")
     actual_gain = meta.get("AnalogueGain")
@@ -565,6 +583,7 @@ def main():
     button_event = threading.Event()
     register_button(pi, button_event)
     start_camera(picam2, config, imx500, intrinsics)
+    sd_notify("READY=1")
 
     print("Starting cat detection with darkness filter...")
     last_cycle_time = None
@@ -580,6 +599,7 @@ def main():
                     picam2, imx500, intrinsics, data_table, url_table,
                     s3_client, labels, s3_bucket,
                 )
+                sd_notify("WATCHDOG=1")
             elif now >= next_tick:
                 elapsed = None if last_cycle_time is None else now - last_cycle_time
                 duration_seconds = compute_duration_seconds(elapsed)
@@ -602,6 +622,7 @@ def main():
                     if last_day_neither_sample_time is None or (sample_now - last_day_neither_sample_time) >= DAY_NEITHER_SAMPLE_INTERVAL_SECONDS:
                         capture_day_neither_sample(picam2)
                         last_day_neither_sample_time = time.monotonic()
+                sd_notify("WATCHDOG=1")
 
             remaining = next_tick - time.monotonic()
             if remaining > 0 and not button_event.is_set():
@@ -610,6 +631,7 @@ def main():
     except KeyboardInterrupt:
         print("Program stopped by user")
     finally:
+        sd_notify("STOPPING=1")
         picam2.stop()
         pi.stop()
 

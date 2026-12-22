@@ -100,7 +100,7 @@ rsync -avz pi2:/home/admin/CatFinder/day_neither_samples/ ./day_neither_samples/
 ```bash
 ssh pi2 'cd /home/admin/CatFinder && \
   sed -i "s/^COLLECT_NIGHT_SAMPLES=.*/COLLECT_NIGHT_SAMPLES=0/; s/^COLLECT_DAY_NEITHER_SAMPLES=.*/COLLECT_DAY_NEITHER_SAMPLES=0/" .env && \
-  pkill -f "[p]ython.*[ /]cat_finder\.py$" && ./monitor_script.sh'
+  sudo systemctl restart catfinder.service'
 ```
 
 ---
