@@ -1019,6 +1019,23 @@ class TestNightSampleCollection(unittest.TestCase):
             self.assertIsNone(capture_night_sample(picam2, intrinsics, samples_dir=tmp, max_files=2))
         picam2.set_controls.assert_not_called()
 
+    def test_capture_night_sample_skips_when_exposure_never_settles(self):
+        picam2 = MagicMock()
+        intrinsics = MagicMock(inference_rate=30.0)
+        unsettled = [MagicMock() for _ in range(2)]
+        for req in unsettled:
+            req.get_metadata.return_value = {"ExposureTime": 33_000, "AnalogueGain": 6.0}
+        drain_reqs = [MagicMock() for _ in range(CAMERA_BUFFER_COUNT)]
+        picam2.capture_request.side_effect = [*unsettled, *drain_reqs]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(capture_night_sample(picam2, intrinsics, samples_dir=tmp, max_settle=2))
+            self.assertEqual(os.listdir(tmp), [])
+        self.assertEqual(picam2.set_controls.call_args_list[-1], call({
+            "AeEnable": True,
+            "FrameDurationLimits": (33_333, 33_333),
+        }))
+
     def test_capture_night_sample_restores_day_mode_on_error(self):
         picam2 = MagicMock()
         intrinsics = MagicMock(inference_rate=30.0)

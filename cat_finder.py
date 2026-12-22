@@ -50,7 +50,7 @@ NIGHT_SAMPLE_INTERVAL_SECONDS = 300
 NIGHT_SAMPLE_MAX_FILES = 1000
 NIGHT_EXPOSURE_US = 4_000_000
 NIGHT_GAIN = 16.0
-NIGHT_SETTLE_MAX_FRAMES = 8
+NIGHT_SETTLE_MAX_FRAMES = 24
 
 
 class TimestampedStream:
@@ -472,6 +472,7 @@ def capture_night_sample(picam2, intrinsics, samples_dir=NIGHT_SAMPLES_DIR,
             "ExposureTime": exposure_us,
             "AnalogueGain": gain,
         })
+        settled = False
         for _ in range(max_settle):
             req = picam2.capture_request()
             try:
@@ -479,17 +480,26 @@ def capture_night_sample(picam2, intrinsics, samples_dir=NIGHT_SAMPLES_DIR,
             finally:
                 req.release()
             if _exposure_settled(meta, exposure_us, gain):
+                settled = True
                 break
+
+        if not settled:
+            print("Night training sample skipped: exposure did not settle in time")
+            return None
 
         req = picam2.capture_request()
         try:
+            meta = req.get_metadata()
             stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             out_path = os.path.join(samples_dir, f"{stamp}_exp{exposure_us // 1_000_000}s_g{int(gain)}.jpg")
             req.save("main", out_path)
             arr = req.make_array("main")
             sample = arr[::8, ::8] if arr.ndim >= 2 else arr
             rgb = sample[..., :3] if sample.ndim == 3 and sample.shape[2] >= 3 else sample
-            print(f"Saved night training sample: {out_path} (rgb={float(np.mean(rgb)):.2f})")
+            print(
+                f"Saved night training sample: {out_path} "
+                f"(exp={meta.get('ExposureTime')}us gain={meta.get('AnalogueGain')} rgb={float(np.mean(rgb)):.2f})"
+            )
             return out_path
         finally:
             req.release()
