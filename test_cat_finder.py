@@ -35,12 +35,14 @@ from cat_finder import (
     add_to_data_dynamodb,
     add_to_url_dynamodb,
     button_pressed,
+    capture_day_neither_sample,
     capture_night_sample,
     classify_request,
     compute_duration_seconds,
     connect_gpio,
     create_aws_clients,
     create_camera,
+    day_neither_sample_collection_enabled,
     get_label,
     install_signal_handlers,
     is_image_too_dark,
@@ -1050,6 +1052,41 @@ class TestNightSampleCollection(unittest.TestCase):
         }))
 
 
+class TestDayNeitherSampleCollection(unittest.TestCase):
+    def test_day_neither_sample_collection_enabled_env_parsing(self):
+        for val, expected in [("1", True), ("true", True), ("YES", True), ("0", False), ("", False)]:
+            with self.subTest(val=val):
+                with patch.dict("os.environ", {"COLLECT_DAY_NEITHER_SAMPLES": val}, clear=True):
+                    self.assertIs(day_neither_sample_collection_enabled(), expected)
+
+    @patch('cat_finder.datetime')
+    def test_capture_day_neither_sample_saves_and_releases(self, mock_dt):
+        mock_dt.now.return_value = datetime(2026, 12, 22, 11, 30, 0)
+        picam2 = MagicMock()
+        req = picam2.capture_request.return_value
+        with tempfile.TemporaryDirectory() as tmp:
+            path = capture_day_neither_sample(picam2, samples_dir=tmp, max_files=5)
+            expected = os.path.join(tmp, "2026-12-22_11-30-00_neither.jpg")
+            self.assertEqual(path, expected)
+            req.save.assert_called_once_with("main", expected)
+            req.release.assert_called_once()
+
+    def test_capture_day_neither_sample_skips_when_cap_reached(self):
+        picam2 = MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            open(os.path.join(tmp, "a.jpg"), "wb").close()
+            self.assertIsNone(capture_day_neither_sample(picam2, samples_dir=tmp, max_files=1))
+        picam2.capture_request.assert_not_called()
+
+    def test_capture_day_neither_sample_releases_on_save_error(self):
+        picam2 = MagicMock()
+        req = picam2.capture_request.return_value
+        req.save.side_effect = RuntimeError("disk error")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(capture_day_neither_sample(picam2, samples_dir=tmp))
+        req.release.assert_called_once()
+
+
 class TestMainWiring(unittest.TestCase):
     def test_wires_setup_monotonic_timing_and_instant_button(self):
         import cat_finder
@@ -1083,6 +1120,7 @@ class TestMainWiring(unittest.TestCase):
             setup_output_streams=DEFAULT, install_signal_handlers=DEFAULT,
             load_settings=DEFAULT, create_aws_clients=DEFAULT,
             night_sample_collection_enabled=DEFAULT,
+            day_neither_sample_collection_enabled=DEFAULT,
             connect_gpio=DEFAULT, load_model=DEFAULT, create_camera=DEFAULT,
             register_button=DEFAULT, start_camera=DEFAULT,
             retry_pending_uploads=DEFAULT, run_detection_cycle=DEFAULT,
@@ -1091,6 +1129,7 @@ class TestMainWiring(unittest.TestCase):
                 patch('cat_finder.time.monotonic', side_effect=lambda: next(times)):
             mocks['load_settings'].return_value = FULL_ENV
             mocks['night_sample_collection_enabled'].return_value = False
+            mocks['day_neither_sample_collection_enabled'].return_value = False
             mocks['create_aws_clients'].return_value = ("data", "urls", "s3")
             mocks['connect_gpio'].return_value = pi
             mocks['load_model'].return_value = ("imx", "intr", ["neither", "checo"])
@@ -1140,6 +1179,7 @@ class TestMainWiring(unittest.TestCase):
             setup_output_streams=DEFAULT, install_signal_handlers=DEFAULT,
             load_settings=DEFAULT, create_aws_clients=DEFAULT,
             night_sample_collection_enabled=DEFAULT,
+            day_neither_sample_collection_enabled=DEFAULT,
             connect_gpio=DEFAULT, load_model=DEFAULT, create_camera=DEFAULT,
             register_button=DEFAULT, start_camera=DEFAULT,
             retry_pending_uploads=DEFAULT, run_detection_cycle=DEFAULT,
@@ -1148,6 +1188,7 @@ class TestMainWiring(unittest.TestCase):
                 patch('cat_finder.time.monotonic', side_effect=lambda: next(times)):
             mocks['load_settings'].return_value = FULL_ENV
             mocks['night_sample_collection_enabled'].return_value = False
+            mocks['day_neither_sample_collection_enabled'].return_value = False
             mocks['create_aws_clients'].return_value = ("data", "urls", "s3")
             mocks['connect_gpio'].return_value = pi
             mocks['load_model'].return_value = ("imx", "intr", ["neither", "checo"])
@@ -1183,6 +1224,7 @@ class TestMainWiring(unittest.TestCase):
             setup_output_streams=DEFAULT, install_signal_handlers=DEFAULT,
             load_settings=DEFAULT, create_aws_clients=DEFAULT,
             night_sample_collection_enabled=DEFAULT,
+            day_neither_sample_collection_enabled=DEFAULT,
             connect_gpio=DEFAULT, load_model=DEFAULT, create_camera=DEFAULT,
             register_button=DEFAULT, start_camera=DEFAULT,
             retry_pending_uploads=DEFAULT, run_detection_cycle=DEFAULT,
@@ -1191,6 +1233,7 @@ class TestMainWiring(unittest.TestCase):
                 patch('cat_finder.time.monotonic', side_effect=lambda: next(times)):
             mocks['load_settings'].return_value = FULL_ENV
             mocks['night_sample_collection_enabled'].return_value = False
+            mocks['day_neither_sample_collection_enabled'].return_value = False
             mocks['create_aws_clients'].return_value = ("data", "urls", "s3")
             mocks['connect_gpio'].return_value = pi
             mocks['load_model'].return_value = ("imx", "intr", ["neither", "checo"])
@@ -1243,6 +1286,50 @@ class TestMainWiring(unittest.TestCase):
             cat_finder.main()
 
         mocks['capture_night_sample'].assert_called_once_with(picam2, "intr")
+
+    def test_collects_day_neither_sample_with_interval_throttle(self):
+        import cat_finder
+
+        picam2, pi = MagicMock(), MagicMock()
+        # Cycle 1 at t=100 returns "neither" -> captures sample (t=101, done t=102)
+        # Cycle 2 at t=141 returns "neither" -> only 40s since last sample (<900s), skips
+        times = iter([100.0, 100.0, 101.0, 102.0, 103.0, 141.0, 142.0, 143.0])
+
+        event = threading.Event()
+        waits = []
+
+        def fake_wait(timeout=None):
+            waits.append(timeout)
+            if len(waits) >= 2:
+                raise KeyboardInterrupt()
+            return False
+
+        event.wait = fake_wait
+
+        with patch.multiple(
+            cat_finder,
+            setup_output_streams=DEFAULT, install_signal_handlers=DEFAULT,
+            load_settings=DEFAULT, create_aws_clients=DEFAULT,
+            night_sample_collection_enabled=DEFAULT,
+            day_neither_sample_collection_enabled=DEFAULT,
+            capture_day_neither_sample=DEFAULT,
+            connect_gpio=DEFAULT, load_model=DEFAULT, create_camera=DEFAULT,
+            register_button=DEFAULT, start_camera=DEFAULT,
+            retry_pending_uploads=DEFAULT, run_detection_cycle=DEFAULT,
+            run_button_capture=DEFAULT,
+        ) as mocks, patch('cat_finder.threading.Event', return_value=event), \
+                patch('cat_finder.time.monotonic', side_effect=lambda: next(times)):
+            mocks['load_settings'].return_value = FULL_ENV
+            mocks['night_sample_collection_enabled'].return_value = False
+            mocks['day_neither_sample_collection_enabled'].return_value = True
+            mocks['create_aws_clients'].return_value = ("data", "urls", "s3")
+            mocks['connect_gpio'].return_value = pi
+            mocks['load_model'].return_value = ("imx", "intr", ["neither", "checo"])
+            mocks['create_camera'].return_value = (picam2, "config")
+            mocks['run_detection_cycle'].return_value = "neither"
+            cat_finder.main()
+
+        mocks['capture_day_neither_sample'].assert_called_once_with(picam2)
 
 
 if __name__ == "__main__":

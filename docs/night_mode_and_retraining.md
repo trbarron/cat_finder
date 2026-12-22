@@ -1,6 +1,6 @@
-# Night Mode Investigation, Data Collection & Retraining Plan
+# Night Mode Investigation, Dataset Inventory & Local Retraining Plan
 
-This document captures our December 2026 low-light experiments on the Raspberry Pi AI Camera (IMX500), the night training-data collection currently running on `pi2`, and the plan to retrain `network.rpk` and enable adaptive Night Mode.
+This document captures our December 2026 low-light experiments on the Raspberry Pi AI Camera (IMX500), the exact inventory and gaps in our current dataset, the automated sample collection running on `pi2`, and our local (no Sony Brain Builder) PyTorch + Sony MCT retraining and Night Mode rollout plan.
 
 ---
 
@@ -26,61 +26,112 @@ This document captures our December 2026 low-light experiments on the Raspberry 
 | Empty bed | `6.0 s / 16.0×` | `100.44` | `48.92` | `102` | `0.4% / 99.6% / 0.0%` | Unmistakably empty bed to human eyes |
 
 ### Why Night Mode Is NOT Enabled Yet
-The **camera hardware** produces clean, sharp images at **`4 s @ 16×` gain** with zero added lighting. However, the Nov 2024 `network.rpk` (256×256 RGB, `2.9 MB`) was trained only on bright daylight frames (`rgb ≈ 65–110`). Because Checo is a black cat, the model learned a dark-center shortcut and classifies an **empty dimly-lit bed as `checo = 99.6%`**. Enabling Night Mode before retraining would log false Checo work hours all night.
+The **camera hardware** produces clean, sharp images at **`4 s @ 16×` gain** with zero added lighting. However, the Nov 2024 `network.rpk` (256×256 RGB, `2.9 MB`, originally created in Sony Brain Builder) was trained only on bright daylight frames (`rgb ≈ 65–110`). Because Checo is a black cat, the model learned a dark-center shortcut and classifies an **empty dimly-lit bed as `checo = 99.6%`**. Enabling Night Mode before retraining would log false Checo work hours all night.
 
 ---
 
-## 2. Active Night Data Collection on `pi2`
+## 2. Current Dataset Inventory (`2026-12-21` Audit)
 
-To fix that shortcut cleanly, `cat_finder.py` includes an opt-in night sample collector (`capture_night_sample`) currently running on `pi2`.
+### Existing Sources
+1. **MacBook backup (`393` JPGs, `141.7 MB`, `2024-08-31` → `2026-01-02`, `165` unique dates):**
+   - Path: `/Users/trb/Desktop/assets/backup-catbucketimages`
+   - Matching label backups: `/Users/trb/Documents/Github/aws-audit-backups-2026-10/dynamodb-catDataRollup-2026-10-02.json`
+   - Current model backup: `/Users/trb/Documents/homelab-backups/2026-12-18/network.rpk` (`2.9 MB`, exact match to `pi2`)
+   - Breakdown by resolution era:
+     - **`640×480` IMX500 era (`2024-12-06` → `2026-01-02`, `248` images — 100% matched):** `145 checo`, `95 tuni`, `8 none`, `0 neither` (3 files on `2026-01-02` overlap with S3).
+     - **`4608×2592` pre-IMX500 era (`2024-08-31` → `2024-11-21`, `145` images):** `100` generic ImageNet cat labels (`Siamese`, `Egyptian`, etc.), `9 checo/tuni`, `36` unmatched/null. Different 16:9 framing — inspect before deciding whether to include.
+2. **S3 bucket `s3://catbucketimages/` (`241` JPGs, `2026-01-02` → `2026-12-21`, `156` unique dates across all 12 months of 2026):**
+   - All `640×480` IMX500 captures (`08:00–22:00` MT), cross-referenced with `s3://catbucketimages/catdata-archive/`:
+   - `134 tuni`, `63 checo`, `22 none`, `22 <unmatched>` (mostly first-frame button presses or today/yesterday still in `catData`), `0 neither`.
+3. **Combined deduplicated IMX500 `640×480` daytime pool today:**
+   - **`checo` (day):** `205` labeled images (`145 + 63 - 3` overlap)
+   - **`tuni` (day):** `229` labeled images (`95 + 134`)
+   - **`neither` (day):** `0` (button presses skip bright `neither` — now being collected via `COLLECT_DAY_NEITHER_SAMPLES=1`)
+   - **`none` (dark 33 ms):** `30` (skip for training; not usable low-light frames)
+   - **`<unmatched>` (2026):** `22` (quick manual review)
+4. **Pi (`pi2`) active training-sample collectors:**
+   - `/home/admin/CatFinder/night_samples/` — ongoing `4 s @ 16×` dark frames (empty bed, Checo, Tuni overnight).
+   - `/home/admin/CatFinder/day_neither_samples/` — ongoing daytime empty-bed (`neither`) frames across morning, midday, afternoon, and dusk.
+   - `/home/admin/CatFinder/long_exposure_samples/` — initial `2026-12-21` sweep frames.
 
-### What Is Being Collected
-- **Location on `pi2`:** `/home/admin/CatFinder/night_samples/` (gitignored)
-- **Filename format:** `YYYY-MM-DD_HH-MM-SS_exp4s_g16.jpg` (~45 KB each, 640×480 JPEG)
-- **Capture settings:** `ExposureTime = 4,000,000 µs` (`4 s`), `AnalogueGain = 16.0` (verified via sensor metadata before saving; unsettled frames are discarded)
-- **Cadence:** 1 frame every **5 minutes** (`NIGHT_SAMPLE_INTERVAL_SECONDS = 300`, ~12/hour, ~140/night) only while the room is dark (`label == "none"`)
-- **Safety limits:**
-  - Hard cap of **1,000 files** (`NIGHT_SAMPLE_MAX_FILES = 1000`, ~45 MB max on 22 GB free)
-  - **Zero AWS writes** — never logs to DynamoDB or uploads to S3
-  - Immediately restores **30 fps Day auto-exposure** after every capture (~9 s total per sample)
-  - Automatically stops collecting as soon as room lights turn on or sunrise arrives
+### Dataset Size & Quality Targets (Fixed-Camera 3-Class Transfer Learning)
 
-### How It Is Controlled
-Enabled via `.env` on `pi2`:
+Because the camera is fixed and we fine-tune a pretrained backbone (MobileNetV2), **diversity across days, lighting, blankets, and poses matters much more than raw frame count**:
+
+| Class / Bucket | Minimum Viable | Solid Production Target | Current Status |
+| --- | ---: | ---: | --- |
+| `checo` (day) | 100 | **200–350** | **205** across ~2 years (strong; verify labels) |
+| `tuni` (day) | 100 | **200–350** | **229** across ~2 years (strong; verify labels) |
+| `neither` (day) | 100 | **200–300** | **0** → ~3–4 days via `COLLECT_DAY_NEITHER_SAMPLES=1` |
+| `checo` (night `4 s @ 16×`) | 30–50 | **100–150** | Collecting now via `COLLECT_NIGHT_SAMPLES=1` |
+| `tuni` (night `4 s @ 16×`) | 30–50 | **100–150** | Collecting now via `COLLECT_NIGHT_SAMPLES=1` |
+| `neither` (night `4 s @ 16×`) | 50 | **150–200** | Collecting now (`12+` on night 1 already) |
+| **Total curated dataset** | **~450–500** | **~1,000–1,500** | **~434 labeled day + growing night & day-neither** |
+
+**Curation rules:**
+- **Always visually verify auto-labels** before training (archive labels came from the old model; a quick pass catches old mistakes before they get baked into the new model).
+- **Split 80% train / 20% val by calendar day** (never randomly across consecutive frames from the same nap, which leaks near-duplicates into validation).
+- **Subsample long naps** when pulling `night_samples/` (keep at most ~5–10 frames per uninterrupted multi-hour nap so one night doesn't dominate the training loss).
+
+---
+
+## 3. Active Sample Collection on `pi2`
+
+Both collectors are opt-in via `/home/admin/CatFinder/.env` and **never write to DynamoDB or S3**:
+
 ```bash
 COLLECT_NIGHT_SAMPLES=1
+COLLECT_DAY_NEITHER_SAMPLES=1
 ```
 
-To **turn off** collection once enough night frames are gathered:
-```bash
-ssh pi2 'cd /home/admin/CatFinder && sed -i "s/^COLLECT_NIGHT_SAMPLES=.*/COLLECT_NIGHT_SAMPLES=0/" .env && pkill -f "[p]ython.*[ /]cat_finder\.py$" && ./monitor_script.sh'
-```
+| Collector | Directory on `pi2` | Trigger | Cadence | Hard Cap | Exposure |
+| --- | --- | --- | --- | --- | --- |
+| Night samples | `night_samples/` | `label == "none"` (dark) | 1 / 5 min (`300 s`) | `1,000` files (~45 MB) | `4 s @ 16×`, auto-restores 30 fps Day Mode |
+| Day `neither` samples | `day_neither_samples/` | `label == "neither"` (bright) | 1 / 15 min (`900 s`) | `500` files (~20 MB) | Normal Day Mode (30 fps auto) |
 
-### Existing Image Sources Available for Retraining
-1. **`pi2:/home/admin/CatFinder/night_samples/`** — ongoing `4 s @ 16×` night frames (empty bed, Checo, Tuni across overnight hours).
-2. **`pi2:/home/admin/CatFinder/long_exposure_samples/`** — initial dusk/night sweep frames from `2026-12-21` (Checo + empty bed across `1 s–8 s`).
-3. **`s3://catbucketimages/*.jpg`** — 239+ real daytime button-triggered camera photos (timestamps match `s3://catbucketimages/catdata-archive/` for semi-automated pre-labeling).
-4. **Original training dataset + newer cat photos** (off-Pi).
-
-### Pulling Collected Samples Off `pi2`
+### Pull Collected Samples Off `pi2`
 ```bash
-mkdir -p ./night_samples
+mkdir -p ./night_samples ./day_neither_samples
 rsync -avz pi2:/home/admin/CatFinder/night_samples/ ./night_samples/
+rsync -avz pi2:/home/admin/CatFinder/day_neither_samples/ ./day_neither_samples/
+```
+
+### Turn Off Collection Once Dataset Is Complete
+```bash
+ssh pi2 'cd /home/admin/CatFinder && \
+  sed -i "s/^COLLECT_NIGHT_SAMPLES=.*/COLLECT_NIGHT_SAMPLES=0/; s/^COLLECT_DAY_NEITHER_SAMPLES=.*/COLLECT_DAY_NEITHER_SAMPLES=0/" .env && \
+  pkill -f "[p]ython.*[ /]cat_finder\.py$" && ./monitor_script.sh'
 ```
 
 ---
 
-## 3. Next Steps: Retrain → Enable Adaptive Night Mode
+## 4. Local Open-Source Retraining Pipeline (No Sony Brain Builder)
 
-1. **Gather 2–3 nights of samples** so `night_samples/` includes empty-bed (`neither`), `checo`, and `tuni` night frames across different poses and ambient light levels.
-2. **Build & verify the combined dataset**:
-   - Organize into `train/{neither,checo,tuni}` and `val/{neither,checo,tuni}`, **splitting by calendar day** so validation tests unseen lighting/blankets.
-   - Include varied daytime + nighttime `neither` frames (empty bed, shifted shadows, moved objects).
-3. **Train, quantize, and package `network.rpk`**:
-   - Fine-tune a lightweight 256×256 RGB backbone (MobileNetV2 / MobileNetV3 / EfficientNet-Lite) with brightness, contrast, color-jitter, and noise augmentations.
-   - INT8-quantize using Sony's `model_compression_toolkit` with ~50–100 representative bright + dim calibration images, convert via `imx500-converter` (`packerOut.zip`), and package on `pi2` with `/usr/bin/imx500-package`.
-   - Keep a backup of the Nov 2024 model (`network.rpk.bak`) and verify confusion matrix on held-out dark + bright frames (confirming empty dark bed → `neither`).
-4. **Implement adaptive Day/Night exposure in `cat_finder.py`**:
-   - **Day Mode (`AeEnable=True`, 30 fps):** normal operation; enter Night Mode when true `rgb_mean < 12`.
-   - **Night Mode (`AeEnable=False`, `gain=16×`, adaptive `1 s → 2 s → 4 s → 6 s` targeting `rgb ∈ [25, 65]`):** stays in Night Mode with zero per-cycle settle lag; exits immediately back to Day Mode on blowout (`rgb_mean > 150` or `p95 >= 245`) when lights turn on; falls back to `"none"` if `rgb_mean < 5` even at max exposure.
-   - Turn off `COLLECT_NIGHT_SAMPLES=0` on `pi2`.
+We will build a reproducible, self-contained PyTorch + Sony MCT training pipeline directly in this repo (no cloud vendor lock-in):
+
+1. **Dataset assembly & fast label verification:**
+   - Merge MacBook `backup-catbucketimages` (`640×480` set) + `s3://catbucketimages/` + `pi2` `night_samples/` + `day_neither_samples/`.
+   - Auto-pre-label from archives, deduplicate near-identical nap frames, and verify labels via a lightweight local review UI into `dataset/{train,val}/{neither,checo,tuni}` (split by calendar day).
+2. **PyTorch training (`256×256 RGB`, MobileNetV2):**
+   - Fine-tune `torchvision.models.mobilenet_v2` with a 3-class head (`neither`, `checo`, `tuni`) and baked-in `Softmax` (matching `cat_finder.py`'s existing output contract).
+   - Augmentations: horizontal flip, mild affine/crop, `ColorJitter`, random gamma/brightness shifts, and light Gaussian noise to cover dusk/night lighting smoothly.
+   - Balanced sampling across `(class, day/night)` buckets; trains in ~3–5 minutes on MacBook Apple Silicon (`mps`) or CPU/Colab.
+3. **INT8 quantization & IMX500 packaging (Sony open-source CLI toolchain):**
+   - Quantize with Sony's **`model-compression-toolkit` (`mct`)** using ~100 balanced bright + dark calibration frames → quantized `.onnx`.
+   - Convert on x86_64 Linux using **`imx500-converter[pt]` (`imxconv-pt`)** → `packerOut.zip`.
+   - Package on `pi2` with `/usr/bin/imx500-package -i packerOut.zip -o out/` → `network.rpk`.
+4. **Validation & adaptive Day/Night rollout:**
+   - Keep `network.rpk.bak` on `pi2`, verify confusion matrix on held-out day + night frames (especially confirming empty dark bed → `neither` and separating `checo` vs. `tuni` at `4 s @ 16×`).
+   - Enable adaptive Day/Night exposure in `cat_finder.py`:
+     - **Day Mode (`AeEnable=True`, 30 fps):** enter Night Mode when `rgb_mean < 12`.
+     - **Night Mode (`AeEnable=False`, `gain=16×`, adaptive `1 s → 2 s → 4 s → 6 s` targeting `rgb ∈ [25, 65]`):** stays in Night Mode with zero per-cycle settle overhead; exits immediately back to Day Mode on blowout (`rgb_mean > 150` or `p95 >= 245`) when lights come on; falls back to `"none"` if `rgb_mean < 5` even at max exposure.
+   - Disable `COLLECT_NIGHT_SAMPLES=0` and `COLLECT_DAY_NEITHER_SAMPLES=0`.
+
+---
+
+## 5. Future Idea: Detecting Other Things in the Scene
+
+Because we are archiving clean, full `640×480` frames now, the same dataset can later be extended without re-collecting from scratch:
+- **Exclusive extra states** (e.g., `both_cats`, `person`, `blanket_only`): just add a class folder and retrain the same MobileNetV2 classifier.
+- **Multiple simultaneous scene attributes** (e.g., `checo` + `tuni` together, closet door open/closed, toy in bed, sunbeam): switch the final layer from `Softmax` to multi-label `Sigmoid` (still fast and tiny on IMX500).
+- **Spatial multi-object detection** (bounding boxes for cats, people, objects anywhere in the room): switch to an IMX500-supported detector backbone (`NanoDet`, `SSD MobileNetV2`, or `YOLO-Nano`) using bounding-box annotations on these same archived frames.

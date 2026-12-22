@@ -41,6 +41,7 @@ MODEL_PATH = os.path.join(BASE_DIR, "network.rpk")
 LABELS_PATH = os.path.join(BASE_DIR, "labels.txt")
 IMGS_DIR = os.path.join(BASE_DIR, "imgs")
 NIGHT_SAMPLES_DIR = os.path.join(BASE_DIR, "night_samples")
+DAY_NEITHER_SAMPLES_DIR = os.path.join(BASE_DIR, "day_neither_samples")
 CYCLE_SECONDS = 41
 MAX_ENTRY_SECONDS = 120
 CONFIRM_DELAY_SECONDS = 1.5
@@ -51,6 +52,8 @@ NIGHT_SAMPLE_MAX_FILES = 1000
 NIGHT_EXPOSURE_US = 4_000_000
 NIGHT_GAIN = 16.0
 NIGHT_SETTLE_MAX_FRAMES = 24
+DAY_NEITHER_SAMPLE_INTERVAL_SECONDS = 900
+DAY_NEITHER_SAMPLE_MAX_FILES = 500
 
 
 class TimestampedStream:
@@ -520,6 +523,32 @@ def night_sample_collection_enabled():
     return os.getenv("COLLECT_NIGHT_SAMPLES", "").strip().lower() in ("1", "true", "yes")
 
 
+def day_neither_sample_collection_enabled():
+    return os.getenv("COLLECT_DAY_NEITHER_SAMPLES", "").strip().lower() in ("1", "true", "yes")
+
+
+def capture_day_neither_sample(picam2, samples_dir=DAY_NEITHER_SAMPLES_DIR,
+                               max_files=DAY_NEITHER_SAMPLE_MAX_FILES):
+    """Capture one daytime empty-bed ('neither') training frame without writing to AWS."""
+    os.makedirs(samples_dir, exist_ok=True)
+    existing = sum(1 for name in os.listdir(samples_dir) if name.endswith(".jpg"))
+    if existing >= max_files:
+        return None
+
+    req = picam2.capture_request()
+    try:
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        out_path = os.path.join(samples_dir, f"{stamp}_neither.jpg")
+        req.save("main", out_path)
+        print(f"Saved daytime neither training sample: {out_path}")
+        return out_path
+    except Exception as e:
+        print(f"Error capturing daytime neither sample: {e}")
+        return None
+    finally:
+        req.release()
+
+
 def main():
     setup_output_streams()
     install_signal_handlers()
@@ -527,6 +556,7 @@ def main():
     s3_bucket = settings['S3_BUCKET_NAME']
     data_table, url_table, s3_client = create_aws_clients(settings)
     collect_night = night_sample_collection_enabled()
+    collect_day_neither = day_neither_sample_collection_enabled()
 
     pi = connect_gpio()
     imx500, intrinsics, labels = load_model()
@@ -539,6 +569,7 @@ def main():
     print("Starting cat detection with darkness filter...")
     last_cycle_time = None
     last_night_sample_time = None
+    last_day_neither_sample_time = None
     next_tick = time.monotonic()
     try:
         while True:
@@ -566,6 +597,11 @@ def main():
                     if last_night_sample_time is None or (sample_now - last_night_sample_time) >= NIGHT_SAMPLE_INTERVAL_SECONDS:
                         capture_night_sample(picam2, intrinsics)
                         last_night_sample_time = time.monotonic()
+                elif collect_day_neither and label == "neither":
+                    sample_now = time.monotonic()
+                    if last_day_neither_sample_time is None or (sample_now - last_day_neither_sample_time) >= DAY_NEITHER_SAMPLE_INTERVAL_SECONDS:
+                        capture_day_neither_sample(picam2)
+                        last_day_neither_sample_time = time.monotonic()
 
             remaining = next_tick - time.monotonic()
             if remaining > 0 and not button_event.is_set():
