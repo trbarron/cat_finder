@@ -20,6 +20,7 @@ from dataset_utils import (
 )
 from model import CatClassifier, SoftmaxClassifier
 from review_labels import apply_batch_updates, filter_rows, undo_last_batch
+from collect_dataset import BURST_NAME_RE
 
 
 def make_row(fname, date, hour="10", label="checo", lighting="day", verified="false", auto_label=None):
@@ -130,6 +131,17 @@ class TestReviewLabels(unittest.TestCase):
         self.assertEqual(rows[0]["label"], "checo")
         self.assertEqual(rows[0]["verified"], "false")
         self.assertEqual(len(filter_rows(rows, "auto_checo")), 2)
+
+
+class TestBurstNames(unittest.TestCase):
+    def test_burst_filename_carries_label(self):
+        m = BURST_NAME_RE.match("2026-12-22_18-03-27_tuni_night_4s_g16_a.jpg")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "tuni")
+        # Sweep frames and unstamped/unknown labels are ignored.
+        self.assertIsNone(BURST_NAME_RE.match("tuni_night_4s_g16_a.jpg"))
+        self.assertIsNone(BURST_NAME_RE.match("2026-12-22_18-03-27_07_manual_4s_g16.jpg"))
+        self.assertIsNone(BURST_NAME_RE.match("2026-12-22_18-03-27_dog_night_4s_g16.jpg"))
 
 
 if __name__ == "__main__":

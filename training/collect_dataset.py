@@ -11,6 +11,7 @@ Examples:
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -151,6 +152,51 @@ def sync_pi(pi_host, remote_dir):
                 "label": default_label,
                 "verified": "false",
             })
+    rows.extend(sync_pi_bursts(pi_host, remote_dir))
+    return rows
+
+
+BURST_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_(neither|checo|tuni)_night_.+\.jpg$")
+
+
+def sync_pi_bursts(pi_host, remote_dir):
+    """Rsync labeled night bursts (probe_long_exposure.py --burst LABEL) from the Pi.
+
+    The label comes from the filename, set by whoever ran the burst. Rows stay
+    unverified so a quick review_labels.py pass can catch a cat that left mid-burst.
+    """
+    dest = os.path.join(RAW_DIR, "pi_burst")
+    os.makedirs(dest, exist_ok=True)
+    remote = f"{pi_host}:{remote_dir.rstrip('/')}/long_exposure_samples/"
+    cmd = ["rsync", "-azm", "--ignore-missing-args", "--include=*/", "--include=*_night_*.jpg",
+           "--exclude=*", remote, f"{dest}/"]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode not in (0, 23):
+        print(f"Warning: rsync {remote} exited {res.returncode}: {res.stderr.strip()}")
+
+    rows = []
+    for root, _, files in os.walk(dest):
+        for fname in sorted(files):
+            match = BURST_NAME_RE.match(fname)
+            if not match:
+                continue
+            local_path = os.path.join(root, fname)
+            w, h = read_jpeg_size(local_path)
+            date, hour = parse_date_hour(fname)
+            rows.append({
+                "rel_path": os.path.relpath(local_path, DATA_DIR),
+                "filename": fname,
+                "source": "pi_burst",
+                "date": date,
+                "hour": hour,
+                "lighting": "night",
+                "width": str(w),
+                "height": str(h),
+                "auto_label": match.group(1),
+                "label": match.group(1),
+                "verified": "false",
+            })
+    print(f"Pi (labeled night bursts): {len(rows)} JPGs synced")
     return rows
 
 

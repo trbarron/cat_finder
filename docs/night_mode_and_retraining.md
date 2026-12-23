@@ -89,7 +89,22 @@ COLLECT_DAY_NEITHER_SAMPLES=1
 | Night samples | `night_samples/` | `label == "none"` (dark) | 1 / 5 min (`300 s`) | `1,000` files (~45 MB) | `4 s @ 16×`, auto-restores 30 fps Day Mode |
 | Day `neither` samples | `day_neither_samples/` | `label == "neither"` (bright) | 1 / 15 min (`900 s`) | `500` files (~20 MB) | Normal Day Mode (30 fps auto) |
 
+### Labeled Night Burst (When a Cat Is in the Bed in the Dark)
+The passive collector saves unlabeled frames. When you know who is in the bed, a burst
+captures 7 labeled frames (2–6 s @ 12–16×) in ~5 min. It stops `catfinder.service`
+for the burst and starts it again on exit, even if the burst fails:
+
+```bash
+ssh pi2 'cd /home/admin/CatFinder && python3 scripts/probe_long_exposure.py --burst tuni'   # or checo / neither
+```
+
+Files land in `long_exposure_samples/<timestamp>_<label>/` named
+`<timestamp>_<label>_night_<exposure>.jpg`. `training/collect_dataset.py --pi-host pi2`
+pulls them with that label pre-filled (unverified, so a quick `review_labels.py` grid
+pass can catch a cat that left mid-burst).
+
 ### Pull Collected Samples Off `pi2`
+`training/collect_dataset.py --pi-host pi2` syncs all three folders into the training manifest. To copy them by hand instead:
 ```bash
 mkdir -p ./night_samples ./day_neither_samples
 rsync -avz pi2:/home/admin/CatFinder/night_samples/ ./night_samples/

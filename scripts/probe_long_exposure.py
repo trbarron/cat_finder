@@ -8,7 +8,11 @@ full IMX500 class scores, saves JPEGs under long_exposure_samples/, and
 restarts catfinder.service automatically on exit.
 
 Usage (on the Pi):
-    python3 scripts/probe_long_exposure.py
+    python3 scripts/probe_long_exposure.py                # full 33 ms - 8 s exposure sweep
+    python3 scripts/probe_long_exposure.py --burst tuni   # 7 night training frames (2-6 s @ 16x)
+
+Burst files are named <timestamp>_<label>_night_<exposure>.jpg so they can be
+copied straight into training/data/ with their date and label intact.
 """
 import argparse
 from datetime import datetime
@@ -38,6 +42,26 @@ PRESETS = [
     ("09_manual_6s_g16", {"mode": "manual", "exposure_us": 6_000_000, "gain": 16.0}),
     ("10_manual_8s_g16", {"mode": "manual", "exposure_us": 8_000_000, "gain": 16.0}),
 ]
+
+
+# Varied exposures give the trainer natural brightness diversity from one sitting.
+BURST_EXPOSURES = [
+    ("2s_g16", 2_000_000, 16.0),
+    ("3s_g16", 3_000_000, 16.0),
+    ("4s_g12", 4_000_000, 12.0),
+    ("4s_g16_a", 4_000_000, 16.0),
+    ("4s_g16_b", 4_000_000, 16.0),
+    ("5s_g16", 5_000_000, 16.0),
+    ("6s_g16", 6_000_000, 16.0),
+]
+
+
+def burst_presets(label, stamp):
+    """Night training-burst presets with filenames that carry date + label."""
+    return [
+        (f"{stamp}_{label}_night_{suffix}", {"mode": "manual", "exposure_us": exp_us, "gain": gain})
+        for suffix, exp_us, gain in BURST_EXPOSURES
+    ]
 
 
 def clamp(val, bounds):
@@ -154,13 +178,19 @@ def apply_and_capture(picam2, imx500, intrinsics, labels, name, spec, out_dir, m
 def main():
     parser = argparse.ArgumentParser(description="Probe IMX500 long-exposure settings.")
     parser.add_argument("--max-settle", type=int, default=10, help="Max frames to wait for controls to apply")
-    parser.add_argument("--no-restart", action="store_true", help="Do not stop/restart cat_finder.py")
+    parser.add_argument("--no-restart", action="store_true", help="Do not stop/restart catfinder.service")
+    parser.add_argument(
+        "--burst", metavar="LABEL", choices=("neither", "checo", "tuni"),
+        help="Capture a 7-frame night training burst of what's in the bed instead of the full sweep",
+    )
     args = parser.parse_args()
 
-    was_running = False if args.no_restart else stop_cat_finder()
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    out_dir = os.path.join(REPO_DIR, "long_exposure_samples", stamp)
+    presets = burst_presets(args.burst, stamp) if args.burst else PRESETS
+    out_dir = os.path.join(REPO_DIR, "long_exposure_samples", f"{stamp}_{args.burst}" if args.burst else stamp)
     os.makedirs(out_dir, exist_ok=True)
+
+    was_running = False if args.no_restart else stop_cat_finder()
 
     picam2 = None
     try:
@@ -175,7 +205,7 @@ def main():
                 print(f"  control {key}: {picam2.camera_controls[key]}")
 
         print(f"\nSaving samples to {out_dir}")
-        for name, spec in PRESETS:
+        for name, spec in presets:
             apply_and_capture(picam2, imx500, intrinsics, labels, name, spec, out_dir, args.max_settle)
     finally:
         if picam2 is not None:
