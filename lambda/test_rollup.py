@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 from botocore.exceptions import ClientError
+from hypothesis import given, settings, strategies as st
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -329,6 +330,77 @@ class TestDetailsEndpoint(unittest.TestCase):
             body = json.loads(details.lambda_handler({}, None)['body'])
         self.assertEqual(body['last_week_work_time'], 1.0)
         self.assertEqual(body['thirty_days_work_time'], 2.0)
+
+    def test_mid_cleanup_overlap_does_not_double_count(self):
+        """TLA+ RollupProtocol invariant: raw rows for a summarized date must not double-count."""
+        now = datetime.now(ZoneInfo('America/Denver'))
+        day = (now - timedelta(days=2)).strftime('%Y-%m-%d')
+        raw_rows = [
+            entry(f'{day}_10-00-00', 'checo', 3600),
+            entry(f'{day}_11-00-00', 'tuni', 3600),
+        ]
+        summary = cleanup.build_summary(day, raw_rows)
+        # Simulate crash between put_item(summary) and batch_delete(catData): both exist!
+        body, _ = self.response_for([summary], raw_rows)
+        self.assertEqual(body['last_week_work_time'], 2.0)
+        self.assertEqual(body['per_cat_work_time']['checo']['last_week_hours'], 1.0)
+        self.assertEqual(body['per_cat_work_time']['tuni']['last_week_hours'], 1.0)
+
+
+class TestRollupProperties(unittest.TestCase):
+    @settings(max_examples=40, deadline=None)
+    @given(
+        entries_spec=st.lists(
+            st.tuples(
+                st.integers(min_value=0, max_value=23),
+                st.integers(min_value=0, max_value=59),
+                st.integers(min_value=0, max_value=59),
+                st.sampled_from(['tuni', 'checo', 'none', 'neither', 'Siamese cat']),
+                st.one_of(st.none(), st.integers(min_value=1, max_value=120)),
+            ),
+            max_size=25,
+        )
+    )
+    def test_build_summary_matches_raw_aggregation_for_all_mixtures(self, entries_spec):
+        day = '2026-12-10'
+        rows = [
+            entry(f'{day}_{h:02d}-{m:02d}-{s:02d}', lbl, dur)
+            for h, m, s, lbl, dur in entries_spec
+        ]
+        summary = cleanup.build_summary(day, rows)
+
+        expected = {'tuni': 0, 'checo': 0, 'other': 0}
+        for r in rows:
+            if r['label'] in ('none', 'neither'):
+                continue
+            k = r['label'] if r['label'] in ('tuni', 'checo') else 'other'
+            expected[k] += r.get('duration_seconds', cleanup.SECONDS_PER_ENTRY)
+
+        self.assertEqual(summary['CatSeconds'], expected)
+        for cat in ('tuni', 'checo', 'other'):
+            self.assertEqual(sum(summary['HourlyCatSeconds'][cat]), expected[cat])
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        batch_a=st.lists(st.integers(min_value=0, max_value=15), max_size=10),
+        batch_b=st.lists(st.integers(min_value=0, max_value=15), max_size=10),
+    )
+    def test_merge_into_archive_is_commutative_and_idempotent(self, batch_a, batch_b):
+        day = '2026-12-10'
+        rows_a = [entry(f'{day}_10-00-{s:02d}', 'checo', 41) for s in batch_a]
+        rows_b = [entry(f'{day}_10-00-{s:02d}', 'checo', 41) for s in batch_b]
+
+        s3_ab = FakeS3()
+        cleanup.merge_into_archive(s3_ab, day, rows_a)
+        res_ab = cleanup.merge_into_archive(s3_ab, day, rows_b)
+        res_aba = cleanup.merge_into_archive(s3_ab, day, rows_a)  # idempotent
+
+        s3_ba = FakeS3()
+        cleanup.merge_into_archive(s3_ba, day, rows_b)
+        res_ba = cleanup.merge_into_archive(s3_ba, day, rows_a)
+
+        self.assertEqual(res_ab, res_ba)
+        self.assertEqual(res_ab, res_aba)
 
 
 class TestGetCatImage(unittest.TestCase):

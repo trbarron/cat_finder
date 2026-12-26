@@ -43,6 +43,7 @@ def build_transforms(train=True, img_size=IMG_SIZE):
         transforms.ToTensor(),
         RandomGammaAndNoise(),
         norm,
+        transforms.RandomErasing(p=0.25, scale=(0.02, 0.12), ratio=(0.3, 3.3), value=0.0),
     ])
 
 

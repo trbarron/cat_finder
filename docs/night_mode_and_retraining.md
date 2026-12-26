@@ -137,14 +137,22 @@ We will build a reproducible, self-contained PyTorch + Sony MCT training pipelin
    - Package on `pi2` with `/usr/bin/imx500-package -i packerOut.zip -o out/` → `network.rpk`.
 4. **Validation & adaptive Day/Night rollout:**
    - Keep `network.rpk.bak` on `pi2`, verify confusion matrix on held-out day + night frames (especially confirming empty dark bed → `neither` and separating `checo` vs. `tuni` at `4 s @ 16×`).
-   - Enable adaptive Day/Night exposure in `cat_finder.py`:
-     - **Day Mode (`AeEnable=True`, 30 fps):** enter Night Mode when `rgb_mean < 12`.
-     - **Night Mode (`AeEnable=False`, `gain=16×`, adaptive `1 s → 2 s → 4 s → 6 s` targeting `rgb ∈ [25, 65]`):** stays in Night Mode with zero per-cycle settle overhead; exits immediately back to Day Mode on blowout (`rgb_mean > 150` or `p95 >= 245`) when lights come on; falls back to `"none"` if `rgb_mean < 5` even at max exposure.
-   - Disable `COLLECT_NIGHT_SAMPLES=0` and `COLLECT_DAY_NEITHER_SAMPLES=0`.
+   - Enable TLA+-verified Adaptive Day/Night exposure in `cat_finder.py` (`ADAPTIVE_NIGHT_MODE=1`):
+     - **Day Mode (`AeEnable=True`, 30 fps):** enters Night Mode at rung 2 (`0.5 s @ 12×`) after `2` consecutive dark cycles (`rgb_mean < 10.0`) with a `2`-cycle mode cooldown.
+     - **Night Mode (`AeEnable=False`, 7-rung ladder `0.25 s @ 8×` → `12 s @ 12×` targeting `rgb_mean ∈ [22, 75]`):** stays settled in Night Mode with zero per-cycle settle overhead; steps up/down 1 rung as ambient shifts; exits immediately back to Day Mode on blowout (`rgb_mean >= 150` or `p95 >= 245`) when lights turn on; falls back to `"none"` if `rgb_mean < 4` even at max rung; pings `sd_notify("WATCHDOG=1")` during settles so systemd `WatchdogSec=600` is never threatened.
+   - Disable `COLLECT_NIGHT_SAMPLES=0` and `COLLECT_DAY_NEITHER_SAMPLES=0` once all night buckets are strong (or keep `COLLECT_NIGHT_SAMPLES=1` alongside `ADAPTIVE_NIGHT_MODE=1` — `capture_adaptive_night_sample` captures directly from the active night rung without changing camera controls).
 
 ---
 
-## 5. Future Idea: Detecting Other Things in the Scene
+## 5. Formal Verification (TLA+) & Property-Based Testing (Hypothesis)
+
+- **[specs/RollupProtocol.tla](/home/trb/gh/cat_finder/specs/RollupProtocol.tla):** Models the nightly `ChecoCleanUpDB` archive → rollup-summary → `catData` delete protocol concurrently with `checoRestEndpointDetails` reads and `checoRestEndpoint` cache. TLC proved a real double-counting window when a read landed between writing the summary and deleting raw `catData` rows, and verified our `summarized_dates` deduplication fix across all 224 distinct states (`0` errors).
+- **[specs/DayNightExposure.tla](/home/trb/gh/cat_finder/specs/DayNightExposure.tla):** Models the `ExposureController` state machine across all ambient light levels `0..9`. TLC verified `NoOscillation` (`modeFlips <= 1` under constant ambient light) and `WatchdogSafe` (`lastCycleSec < 120` vs. `WatchdogSec=600`) across all 401 distinct states (`0` errors).
+- Run `./specs/verify.sh` to re-run TLC on both specs, `uv run --locked pytest -q` for root + Lambda + Hypothesis property tests, and `cd training && uv run pytest -q` for training + dataset Hypothesis tests.
+
+---
+
+## 6. Future Idea: Detecting Other Things in the Scene
 
 Because we are archiving clean, full `640×480` frames now, the same dataset can later be extended without re-collecting from scratch:
 - **Exclusive extra states** (e.g., `both_cats`, `person`, `blanket_only`): just add a class folder and retrain the same MobileNetV2 classifier.

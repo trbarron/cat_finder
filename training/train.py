@@ -196,14 +196,25 @@ def main():
     print()
 
     usable = []
+    skipped_corrupt = 0
     for r in all_rows:
         if r.get("label") not in CLASSES:
             continue
         if not args.allow_unverified and str(r.get("verified", "")).lower() != "true":
             continue
         full_path = os.path.join(DATA_DIR, r["rel_path"])
-        if os.path.isfile(full_path):
-            usable.append(r)
+        if not os.path.isfile(full_path):
+            continue
+        try:
+            with Image.open(full_path) as img:
+                img.verify()
+        except Exception as e:
+            skipped_corrupt += 1
+            print(f"Warning: skipping corrupt image {r['rel_path']}: {e}")
+            continue
+        usable.append(r)
+    if skipped_corrupt:
+        print(f"Skipped {skipped_corrupt} corrupt image(s) before split.")
 
     if len(usable) < 10:
         hint = "" if args.allow_unverified else " (pass --allow-unverified to run a baseline before manual review)"
@@ -274,7 +285,8 @@ def main():
                 marker = " *"
             print(
                 f"[{stage_name} {epoch:02d}/{epochs:02d}] loss={np.mean(losses):.4f} "
-                f"val_acc={metrics['accuracy']*100:5.1f}% macro_f1={metrics['macro_f1']*100:5.1f}%{marker}"
+                f"val_acc={metrics['accuracy']*100:5.1f}% macro_f1={metrics['macro_f1']*100:5.1f}%{marker}",
+                flush=True,
             )
 
     if args.warmup_epochs > 0:

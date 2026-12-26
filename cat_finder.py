@@ -55,6 +55,27 @@ NIGHT_GAIN = 16.0
 NIGHT_SETTLE_MAX_FRAMES = 24
 DAY_NEITHER_SAMPLE_INTERVAL_SECONDS = 900
 DAY_NEITHER_SAMPLE_MAX_FILES = 500
+DAY_NEITHER_MIN_RGB = 12.0
+
+# Adaptive Day/Night Exposure Controller (formally verified in specs/DayNightExposure.tla)
+NIGHT_EXPOSURE_LADDER = (
+    (250_000, 8.0),
+    (500_000, 12.0),
+    (1_000_000, 12.0),
+    (2_000_000, 16.0),
+    (4_000_000, 16.0),
+    (8_000_000, 12.0),
+    (12_000_000, 12.0),
+)
+NIGHT_ENTER_STEP = 2          # 1-indexed rung (500 ms @ 12x) to avoid dusk blowout
+NIGHT_ENTER_DARK_STREAK = 2   # consecutive dark day cycles before entering Night Mode
+NIGHT_MODE_COOLDOWN = 2       # cycles after mode flip before opposite flip (except blowout)
+DAY_RGB_DARK_THRESHOLD = 10.0
+NIGHT_TARGET_RGB_LOW = 22.0
+NIGHT_TARGET_RGB_HIGH = 75.0
+NIGHT_BLOWOUT_RGB_MEAN = 150.0
+NIGHT_BLOWOUT_RGB_P95 = 245.0
+NIGHT_MIN_USABLE_RGB = 4.0
 
 
 class TimestampedStream:
@@ -99,6 +120,134 @@ def get_label(labels, idx: int) -> str:
         print(f"Warning: label index {idx} out of range (0-{len(labels) - 1})")
         return "unknown"
     return labels[idx]
+
+
+def frame_rgb_stats(request):
+    """Return (rgb_mean, rgb_p95) from a strided 3-channel RGB view (ignoring XBGR alpha=255)."""
+    try:
+        arr = request.make_array("main")
+        sample = arr[::8, ::8] if arr.ndim >= 2 else arr
+        rgb = sample[..., :3] if sample.ndim == 3 and sample.shape[2] >= 3 else sample
+        return float(np.mean(rgb)), float(np.percentile(rgb, 95))
+    except Exception as e:
+        print(f"Error computing RGB stats: {e}")
+        return None, None
+
+
+class ExposureController:
+    """Adaptive Day/Night exposure state machine (verified in specs/DayNightExposure.tla)."""
+
+    def __init__(
+        self,
+        ladder=NIGHT_EXPOSURE_LADDER,
+        enter_step=NIGHT_ENTER_STEP,
+        enter_dark_streak=NIGHT_ENTER_DARK_STREAK,
+        mode_cooldown=NIGHT_MODE_COOLDOWN,
+    ):
+        self.ladder = tuple(ladder)
+        self.enter_step = max(1, min(enter_step, len(self.ladder)))
+        self.enter_dark_streak = enter_dark_streak
+        self.mode_cooldown = mode_cooldown
+        self.mode = "day"
+        self.exp_step = 0
+        self.dark_streak = 0
+        self.cooldown = 0
+
+    @property
+    def is_at_max_step(self) -> bool:
+        return self.mode == "night" and self.exp_step >= len(self.ladder)
+
+    def current_exposure(self):
+        """Return (exposure_us, gain) for current night rung, or None in day auto mode."""
+        if self.mode != "night" or self.exp_step <= 0:
+            return None
+        return self.ladder[self.exp_step - 1]
+
+    def update(self, rgb_mean: float, rgb_p95: float) -> str:
+        """Advance state machine for one cycle and return transition action name."""
+        next_cd = self.cooldown - 1 if self.cooldown > 0 else 0
+
+        if self.mode == "day":
+            if rgb_mean < DAY_RGB_DARK_THRESHOLD:
+                if self.dark_streak + 1 >= self.enter_dark_streak and self.cooldown == 0:
+                    self.mode = "night"
+                    self.exp_step = self.enter_step
+                    self.dark_streak = 0
+                    self.cooldown = self.mode_cooldown
+                    return "enter_night"
+                self.dark_streak = min(self.dark_streak + 1, self.enter_dark_streak)
+                self.cooldown = next_cd
+                return "stay"
+            self.dark_streak = 0
+            self.cooldown = next_cd
+            return "stay"
+
+        # Night mode transitions
+        if rgb_mean >= NIGHT_BLOWOUT_RGB_MEAN or rgb_p95 >= NIGHT_BLOWOUT_RGB_P95:
+            self.mode = "day"
+            self.exp_step = 0
+            self.dark_streak = 0
+            self.cooldown = self.mode_cooldown
+            return "exit_day_blowout"
+
+        if rgb_mean < NIGHT_TARGET_RGB_LOW and self.exp_step < len(self.ladder):
+            self.exp_step += 1
+            self.cooldown = next_cd
+            return "step_up"
+
+        if rgb_mean > NIGHT_TARGET_RGB_HIGH and self.exp_step > 1:
+            self.exp_step -= 1
+            self.cooldown = next_cd
+            return "step_down"
+
+        if rgb_mean > NIGHT_TARGET_RGB_HIGH and self.exp_step == 1 and self.cooldown == 0:
+            self.mode = "day"
+            self.exp_step = 0
+            self.dark_streak = 0
+            self.cooldown = self.mode_cooldown
+            return "exit_day_bright"
+
+        self.cooldown = next_cd
+        return "stay"
+
+    def apply_controls(self, picam2, intrinsics, max_settle=NIGHT_SETTLE_MAX_FRAMES) -> bool:
+        """Push the current mode/rung to Picamera2 and wait for exposure to settle."""
+        if self.mode == "day":
+            day_us = round(1_000_000 / intrinsics.inference_rate)
+            print("ExposureController: switching to Day auto mode")
+            picam2.set_controls({
+                "AeEnable": True,
+                "FrameDurationLimits": (day_us, day_us),
+            })
+            for _ in range(CAMERA_BUFFER_COUNT):
+                req = picam2.capture_request()
+                req.release()
+            sd_notify("WATCHDOG=1")
+            return True
+
+        exp_us, gain = self.current_exposure()
+        frame_us = exp_us + 20_000
+        print(f"ExposureController: switching to Night rung {self.exp_step}/{len(self.ladder)} ({exp_us / 1_000_000:.2f}s @ {gain:.1f}x)")
+        picam2.set_controls({
+            "AeEnable": False,
+            "FrameDurationLimits": (frame_us, frame_us),
+            "ExposureTime": exp_us,
+            "AnalogueGain": gain,
+        })
+        settled = False
+        for _ in range(max_settle):
+            req = picam2.capture_request()
+            try:
+                meta = req.get_metadata()
+            finally:
+                req.release()
+            sd_notify("WATCHDOG=1")
+            if _exposure_settled(meta, exp_us, gain):
+                settled = True
+                break
+        if not settled:
+            print(f"Warning: Night rung {self.exp_step} did not settle within {max_settle} frames")
+        return settled
 
 
 def is_image_too_dark(request, darkness_threshold=30):
@@ -413,26 +562,74 @@ def run_button_capture(picam2, imx500, intrinsics, data_table, url_table, s3_cli
 
 def run_detection_cycle(picam2, imx500, intrinsics, data_table, url_table, s3_client, labels, s3_bucket,
                         duration_seconds=CYCLE_SECONDS, darkness_threshold=DARKNESS_THRESHOLD,
-                        confirm_delay=CONFIRM_DELAY_SECONDS, imgs_dir=IMGS_DIR):
+                        confirm_delay=CONFIRM_DELAY_SECONDS, imgs_dir=IMGS_DIR,
+                        exposure_controller=None):
     """Capture and classify one frame; on a confident cat hit, confirm with a quick second frame."""
     print("Processing regular cycle image")
     request = picam2.capture_request()
-    try:
-        label, confidence = classify_request(request, imx500, intrinsics, labels, darkness_threshold)
-    finally:
-        request.release()
+    effective_threshold = darkness_threshold
+
+    if exposure_controller is not None:
+        action = "stay"
+        released = False
+        try:
+            rgb_mean, rgb_p95 = frame_rgb_stats(request)
+            action = exposure_controller.update(rgb_mean, rgb_p95) if rgb_mean is not None else "stay"
+            if action != "stay":
+                print(
+                    f"ExposureController action={action} mode={exposure_controller.mode} "
+                    f"step={exposure_controller.exp_step} (rgb_mean={rgb_mean:.1f}, p95={rgb_p95:.1f})"
+                )
+        except Exception:
+            request.release()
+            released = True
+            raise
+        if action != "stay" and not released:
+            request.release()
+            exposure_controller.apply_controls(picam2, intrinsics)
+            request = picam2.capture_request()
+            rgb_mean, rgb_p95 = frame_rgb_stats(request)
+
+        try:
+            if exposure_controller.mode == "day":
+                if rgb_mean is not None and rgb_mean < DAY_RGB_DARK_THRESHOLD:
+                    print(f"Day frame dark (rgb_mean={rgb_mean:.1f}, streak={exposure_controller.dark_streak}) - classifying 'none'")
+                    return "none"
+                label, confidence = classify_request(request, imx500, intrinsics, labels, darkness_threshold=0)
+                effective_threshold = 0
+            else:
+                if rgb_mean is not None and (rgb_mean >= NIGHT_BLOWOUT_RGB_MEAN or rgb_p95 >= NIGHT_BLOWOUT_RGB_P95):
+                    print(f"Night frame blown out (rgb_mean={rgb_mean:.1f}, p95={rgb_p95:.1f}) - classifying 'none'")
+                    return "none"
+                if exposure_controller.is_at_max_step and rgb_mean is not None and rgb_mean < NIGHT_MIN_USABLE_RGB:
+                    print(f"Night frame pitch black at max rung (rgb_mean={rgb_mean:.1f}) - classifying 'none'")
+                    return "none"
+                label, confidence = classify_request(request, imx500, intrinsics, labels, darkness_threshold=0)
+                effective_threshold = 0
+        finally:
+            request.release()
+    else:
+        try:
+            label, confidence = classify_request(request, imx500, intrinsics, labels, darkness_threshold)
+        finally:
+            request.release()
 
     if label is None or label in ("none", "neither") or confidence <= CONFIDENCE_THRESHOLD:
         return label
 
-    time.sleep(confirm_delay)
+    sleep_sec = confirm_delay
+    if exposure_controller is not None and exposure_controller.mode == "night":
+        exp_us, _ = exposure_controller.current_exposure()
+        sleep_sec = max(0.0, confirm_delay - (exp_us / 1_000_000))
+    if sleep_sec > 0:
+        time.sleep(sleep_sec)
 
     confirm_request = picam2.capture_request()
     try:
         return process_detection(
             confirm_request, imx500, intrinsics, data_table, url_table, s3_client, labels,
             s3_bucket=s3_bucket, is_button_triggered=False,
-            previous_label=label, darkness_threshold=darkness_threshold,
+            previous_label=label, darkness_threshold=effective_threshold,
             duration_seconds=duration_seconds, imgs_dir=imgs_dir,
         )
     finally:
@@ -537,12 +734,46 @@ def capture_night_sample(picam2, intrinsics, samples_dir=NIGHT_SAMPLES_DIR,
             req.release()
 
 
+def adaptive_night_mode_enabled():
+    return os.getenv("ADAPTIVE_NIGHT_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
 def night_sample_collection_enabled():
     return os.getenv("COLLECT_NIGHT_SAMPLES", "").strip().lower() in ("1", "true", "yes")
 
 
 def day_neither_sample_collection_enabled():
     return os.getenv("COLLECT_DAY_NEITHER_SAMPLES", "").strip().lower() in ("1", "true", "yes")
+
+
+def capture_adaptive_night_sample(picam2, exposure_controller, samples_dir=NIGHT_SAMPLES_DIR,
+                                  max_files=NIGHT_SAMPLE_MAX_FILES):
+    """Save one already-exposed frame while in Adaptive Night Mode without changing controls."""
+    exp = exposure_controller.current_exposure()
+    if exp is None:
+        return None
+    os.makedirs(samples_dir, exist_ok=True)
+    existing = sum(1 for name in os.listdir(samples_dir) if name.endswith(".jpg"))
+    if existing >= max_files:
+        return None
+
+    exp_us, gain = exp
+    req = picam2.capture_request()
+    try:
+        rgb_mean, rgb_p95 = frame_rgb_stats(req)
+        if rgb_mean is not None and (rgb_mean >= NIGHT_BLOWOUT_RGB_MEAN or rgb_p95 >= NIGHT_BLOWOUT_RGB_P95):
+            return None
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        exp_tag = f"{exp_us // 1_000_000}s" if exp_us >= 1_000_000 else f"{exp_us // 1_000}ms"
+        out_path = os.path.join(samples_dir, f"{stamp}_exp{exp_tag}_g{int(gain)}.jpg")
+        req.save("main", out_path)
+        print(f"Saved adaptive night sample: {out_path} (rgb={rgb_mean})")
+        return out_path
+    except Exception as e:
+        print(f"Error capturing adaptive night sample: {e}")
+        return None
+    finally:
+        req.release()
 
 
 def capture_day_neither_sample(picam2, samples_dir=DAY_NEITHER_SAMPLES_DIR,
@@ -555,6 +786,10 @@ def capture_day_neither_sample(picam2, samples_dir=DAY_NEITHER_SAMPLES_DIR,
 
     req = picam2.capture_request()
     try:
+        rgb_mean, _ = frame_rgb_stats(req)
+        if rgb_mean is not None and rgb_mean < DAY_NEITHER_MIN_RGB:
+            print(f"Skipped dark frame for daytime neither sample (rgb_mean={rgb_mean:.1f})")
+            return None
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         out_path = os.path.join(samples_dir, f"{stamp}_neither.jpg")
         req.save("main", out_path)
@@ -573,8 +808,10 @@ def main():
     settings = load_settings()
     s3_bucket = settings['S3_BUCKET_NAME']
     data_table, url_table, s3_client = create_aws_clients(settings)
+    adaptive_night = adaptive_night_mode_enabled()
     collect_night = night_sample_collection_enabled()
     collect_day_neither = day_neither_sample_collection_enabled()
+    exposure_controller = ExposureController() if adaptive_night else None
 
     pi = connect_gpio()
     imx500, intrinsics, labels = load_model()
@@ -585,7 +822,8 @@ def main():
     start_camera(picam2, config, imx500, intrinsics)
     sd_notify("READY=1")
 
-    print("Starting cat detection with darkness filter...")
+    mode_desc = "adaptive Day/Night exposure" if adaptive_night else "darkness filter"
+    print(f"Starting cat detection with {mode_desc}...")
     last_cycle_time = None
     last_night_sample_time = None
     last_day_neither_sample_time = None
@@ -608,16 +846,24 @@ def main():
                 if next_tick <= now:
                     next_tick = now + CYCLE_SECONDS
                 retry_pending_uploads(s3_client, s3_bucket)
+                cycle_kwargs = {"duration_seconds": duration_seconds}
+                if exposure_controller is not None:
+                    cycle_kwargs["exposure_controller"] = exposure_controller
                 label = run_detection_cycle(
                     picam2, imx500, intrinsics, data_table, url_table,
-                    s3_client, labels, s3_bucket, duration_seconds=duration_seconds,
+                    s3_client, labels, s3_bucket, **cycle_kwargs,
                 )
-                if collect_night and label == "none":
+                if collect_night and exposure_controller is not None and exposure_controller.mode == "night":
+                    sample_now = time.monotonic()
+                    if last_night_sample_time is None or (sample_now - last_night_sample_time) >= NIGHT_SAMPLE_INTERVAL_SECONDS:
+                        capture_adaptive_night_sample(picam2, exposure_controller)
+                        last_night_sample_time = time.monotonic()
+                elif collect_night and exposure_controller is None and label == "none":
                     sample_now = time.monotonic()
                     if last_night_sample_time is None or (sample_now - last_night_sample_time) >= NIGHT_SAMPLE_INTERVAL_SECONDS:
                         capture_night_sample(picam2, intrinsics)
                         last_night_sample_time = time.monotonic()
-                elif collect_day_neither and label == "neither":
+                elif collect_day_neither and label == "neither" and (exposure_controller is None or exposure_controller.mode == "day"):
                     sample_now = time.monotonic()
                     if last_day_neither_sample_time is None or (sample_now - last_day_neither_sample_time) >= DAY_NEITHER_SAMPLE_INTERVAL_SECONDS:
                         capture_day_neither_sample(picam2)

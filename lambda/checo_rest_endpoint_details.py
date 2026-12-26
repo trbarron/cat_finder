@@ -168,8 +168,10 @@ def lambda_handler(event, context):
     # Work seconds per Mountain-Time hour over the last 30 days, per cat
     histogram_seconds = defaultdict(lambda: defaultdict(int))
 
+    summarized_dates = set()
     for summary in summaries:
         item_date = summary['Date']
+        summarized_dates.add(item_date)
         if 'CatSeconds' in summary:
             cat_secs = {k: int(v) for k, v in summary['CatSeconds'].items()}
         else:
@@ -215,6 +217,10 @@ def lambda_handler(event, context):
         # Timestamps are written by the Pi in Mountain Time
         item_timestamp = item_timestamp.replace(tzinfo=MOUNTAIN_TZ)
         item_date = item_timestamp.strftime('%Y-%m-%d')
+        # Skip raw catData rows whose date is already in a v2 summary so a
+        # mid-delete cleanup window or crash can never double-count that day.
+        if item_date in summarized_dates:
+            continue
         cat_key = label if label in CATS else 'other'
         secs = entry_duration_seconds(item)
 

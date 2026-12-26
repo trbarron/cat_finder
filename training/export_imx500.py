@@ -158,14 +158,19 @@ def main():
 
     if args.package_pi:
         remote_tmp = f"/tmp/imx500_pkg_{os.path.basename(run_dir)}"
-        subprocess.run(["ssh", args.package_pi, f"mkdir -p {remote_tmp}"], check=True)
-        subprocess.run(["scp", packer_zip, f"{args.package_pi}:{remote_tmp}/packerOut.zip"], check=True)
-        subprocess.run([
-            "ssh", args.package_pi,
-            f"imx500-package -i {remote_tmp}/packerOut.zip -o {remote_tmp}/out && ls -lh {remote_tmp}/out/network.rpk"
-        ], check=True)
+        ssh_opts = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=15"]
+        subprocess.run(["ssh", *ssh_opts, args.package_pi, f"mkdir -p {remote_tmp}"], check=True)
+        subprocess.run(["scp", *ssh_opts, packer_zip, f"{args.package_pi}:{remote_tmp}/packerOut.zip"], check=True)
+        # Briefly stop catfinder.service on 512 MB Pi Zero 2 W so imx500-package has ample RAM.
+        pkg_cmd = (
+            f"trap 'sudo systemctl start catfinder.service >/dev/null 2>&1 || true' EXIT; "
+            f"sudo systemctl stop catfinder.service >/dev/null 2>&1 || true; "
+            f"imx500-package -i {remote_tmp}/packerOut.zip -o {remote_tmp}/out && "
+            f"ls -lh {remote_tmp}/out/network.rpk"
+        )
+        subprocess.run(["ssh", *ssh_opts, args.package_pi, pkg_cmd], check=True)
         local_rpk = os.path.join(export_dir, "network.rpk")
-        subprocess.run(["scp", f"{args.package_pi}:{remote_tmp}/out/network.rpk", local_rpk], check=True)
+        subprocess.run(["scp", *ssh_opts, f"{args.package_pi}:{remote_tmp}/out/network.rpk", local_rpk], check=True)
         print(f"Packaged IMX500 network.rpk saved to: {local_rpk}")
         print(
             f"\nTo deploy to {args.package_pi} (keeping a backup):\n"

@@ -29,3 +29,4 @@ day_neither_samples/
 training/.venv/
 training/data/
 training/runs/
+specs/*_TTrace_*.tla

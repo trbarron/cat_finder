@@ -10,6 +10,7 @@ from unittest.mock import DEFAULT, MagicMock, call, patch
 
 import numpy as np
 from botocore.exceptions import ClientError, EndpointConnectionError
+from hypothesis import given, settings, strategies as st
 
 # Mock hardware modules before importing cat_finder
 sys.modules['pigpio'] = MagicMock()
@@ -27,14 +28,28 @@ from cat_finder import (
     CAMERA_BUFFER_COUNT,
     CYCLE_SECONDS,
     DARKNESS_THRESHOLD,
+    DAY_NEITHER_MIN_RGB,
+    DAY_RGB_DARK_THRESHOLD,
     IMGS_DIR,
     MAX_ENTRY_SECONDS,
+    NIGHT_BLOWOUT_RGB_MEAN,
+    NIGHT_BLOWOUT_RGB_P95,
+    NIGHT_ENTER_DARK_STREAK,
+    NIGHT_ENTER_STEP,
+    NIGHT_EXPOSURE_LADDER,
+    NIGHT_MIN_USABLE_RGB,
+    NIGHT_MODE_COOLDOWN,
+    NIGHT_TARGET_RGB_HIGH,
+    NIGHT_TARGET_RGB_LOW,
     REQUIRED_ENV_VARS,
     Classification,
+    ExposureController,
     TimestampedStream,
+    adaptive_night_mode_enabled,
     add_to_data_dynamodb,
     add_to_url_dynamodb,
     button_pressed,
+    capture_adaptive_night_sample,
     capture_day_neither_sample,
     capture_night_sample,
     classify_request,
@@ -43,6 +58,7 @@ from cat_finder import (
     create_aws_clients,
     create_camera,
     day_neither_sample_collection_enabled,
+    frame_rgb_stats,
     get_label,
     install_signal_handlers,
     is_image_too_dark,
@@ -147,6 +163,16 @@ class TestComputeDurationSeconds(unittest.TestCase):
     def test_clamps_maximum(self):
         self.assertEqual(compute_duration_seconds(500.0), MAX_ENTRY_SECONDS)
         self.assertEqual(compute_duration_seconds(95.0, max_seconds=90), 90)
+
+    @settings(max_examples=60, deadline=None)
+    @given(elapsed=st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False))
+    def test_duration_always_within_bounds_and_exact_in_range(self, elapsed):
+        val = compute_duration_seconds(elapsed)
+        self.assertIsInstance(val, int)
+        self.assertGreaterEqual(val, 1)
+        self.assertLessEqual(val, MAX_ENTRY_SECONDS)
+        if 1 <= round(elapsed) <= MAX_ENTRY_SECONDS:
+            self.assertEqual(val, round(elapsed))
 
 
 class TestParseClassificationResults(unittest.TestCase):
@@ -1401,6 +1427,296 @@ class TestMainWiring(unittest.TestCase):
             mocks['sd_notify'].call_args_list,
             [call("READY=1"), call("WATCHDOG=1"), call("STOPPING=1")],
         )
+
+
+class TestFrameRgbStats(unittest.TestCase):
+    def test_strips_xbgr_alpha_channel_and_computes_stats(self):
+        request = MagicMock()
+        # 4-channel XBGR8888: RGB=10, alpha=255 -> 4-ch mean would be 71.25, true RGB mean must be 10.0
+        img = np.zeros((32, 32, 4), dtype=np.uint8)
+        img[..., :3] = 10
+        img[..., 3] = 255
+        request.make_array.return_value = img
+        rgb_mean, rgb_p95 = frame_rgb_stats(request)
+        self.assertAlmostEqual(rgb_mean, 10.0, places=5)
+        self.assertAlmostEqual(rgb_p95, 10.0, places=5)
+
+    def test_handles_camera_error(self):
+        request = MagicMock()
+        request.make_array.side_effect = RuntimeError("camera failure")
+        self.assertEqual(frame_rgb_stats(request), (None, None))
+
+
+class TestExposureController(unittest.TestCase):
+    def test_env_flag_parsing(self):
+        for val, expected in [("1", True), ("true", True), ("YES", True), ("0", False), ("", False)]:
+            with self.subTest(val=val):
+                with patch.dict("os.environ", {"ADAPTIVE_NIGHT_MODE": val}, clear=True):
+                    self.assertIs(adaptive_night_mode_enabled(), expected)
+
+    def test_day_to_night_hysteresis_and_ladder_stepping(self):
+        ctrl = ExposureController()
+        self.assertEqual((ctrl.mode, ctrl.exp_step), ("day", 0))
+        self.assertIsNone(ctrl.current_exposure())
+
+        # Single dark frame does NOT enter night mode yet (hysteresis = 2)
+        self.assertEqual(ctrl.update(5.0, 12.0), "stay")
+        self.assertEqual((ctrl.mode, ctrl.exp_step, ctrl.dark_streak), ("day", 0, 1))
+
+        # Second consecutive dark frame enters night mode at enter_step (rung 2 = 500ms @ 12x)
+        self.assertEqual(ctrl.update(5.0, 12.0), "enter_night")
+        self.assertEqual((ctrl.mode, ctrl.exp_step, ctrl.cooldown), ("night", NIGHT_ENTER_STEP, NIGHT_MODE_COOLDOWN))
+        self.assertEqual(ctrl.current_exposure(), NIGHT_EXPOSURE_LADDER[NIGHT_ENTER_STEP - 1])
+
+        # Dim night frame steps up rung by rung until max rung
+        self.assertEqual(ctrl.update(10.0, 25.0), "step_up")
+        self.assertEqual(ctrl.exp_step, NIGHT_ENTER_STEP + 1)
+        while not ctrl.is_at_max_step:
+            self.assertEqual(ctrl.update(10.0, 25.0), "step_up")
+        self.assertEqual(ctrl.exp_step, len(NIGHT_EXPOSURE_LADDER))
+        # At max rung, dim frame stays put
+        self.assertEqual(ctrl.update(2.0, 5.0), "stay")
+
+        # Bright dawn steps down to rung 1, then exits to day auto when still bright after cooldown
+        for _ in range(len(NIGHT_EXPOSURE_LADDER) - 1):
+            self.assertEqual(ctrl.update(90.0, 180.0), "step_down")
+        self.assertEqual(ctrl.exp_step, 1)
+        self.assertEqual(ctrl.update(90.0, 180.0), "exit_day_bright")
+        self.assertEqual((ctrl.mode, ctrl.exp_step), ("day", 0))
+
+    def test_blowout_exits_night_immediately_ignoring_cooldown(self):
+        ctrl = ExposureController()
+        ctrl.update(5.0, 10.0)
+        self.assertEqual(ctrl.update(5.0, 10.0), "enter_night")
+        self.assertEqual(ctrl.cooldown, NIGHT_MODE_COOLDOWN)
+        # Lights switched on right after entering night mode -> instant exit!
+        self.assertEqual(ctrl.update(180.0, 255.0), "exit_day_blowout")
+        self.assertEqual((ctrl.mode, ctrl.exp_step, ctrl.cooldown), ("day", 0, NIGHT_MODE_COOLDOWN))
+
+    def test_bright_day_resets_dark_streak(self):
+        ctrl = ExposureController()
+        self.assertEqual(ctrl.update(4.0, 10.0), "stay")
+        self.assertEqual(ctrl.dark_streak, 1)
+        self.assertEqual(ctrl.update(50.0, 120.0), "stay")
+        self.assertEqual(ctrl.dark_streak, 0)
+
+    def test_apply_controls_day_and_night_with_watchdog(self):
+        ctrl = ExposureController()
+        picam2 = MagicMock()
+        intrinsics = MagicMock(inference_rate=30.0)
+
+        # Enter night mode and verify set_controls + settle + watchdog pings
+        ctrl.update(3.0, 8.0)
+        ctrl.update(3.0, 8.0)
+        exp_us, gain = ctrl.current_exposure()
+        unsettled = MagicMock()
+        unsettled.get_metadata.return_value = {"ExposureTime": 33_000, "AnalogueGain": 6.0}
+        settled = MagicMock()
+        settled.get_metadata.return_value = {"ExposureTime": exp_us, "AnalogueGain": gain}
+        picam2.capture_request.side_effect = [unsettled, settled]
+
+        with patch("cat_finder.sd_notify") as mock_notify:
+            self.assertTrue(ctrl.apply_controls(picam2, intrinsics, max_settle=5))
+        picam2.set_controls.assert_called_once_with({
+            "AeEnable": False,
+            "FrameDurationLimits": (exp_us + 20_000, exp_us + 20_000),
+            "ExposureTime": exp_us,
+            "AnalogueGain": gain,
+        })
+        self.assertEqual(mock_notify.call_count, 2)
+        unsettled.release.assert_called_once()
+        settled.release.assert_called_once()
+
+        # Switch back to day mode and verify drain
+        ctrl.update(200.0, 255.0)
+        picam2.reset_mock()
+        drain = [MagicMock() for _ in range(CAMERA_BUFFER_COUNT)]
+        picam2.capture_request.side_effect = drain
+        with patch("cat_finder.sd_notify") as mock_notify:
+            self.assertTrue(ctrl.apply_controls(picam2, intrinsics))
+        picam2.set_controls.assert_called_once_with({
+            "AeEnable": True,
+            "FrameDurationLimits": (33_333, 33_333),
+        })
+        for req in drain:
+            req.release.assert_called_once()
+        mock_notify.assert_called_once_with("WATCHDOG=1")
+
+    @settings(max_examples=80, deadline=None)
+    @given(
+        ambient=st.floats(min_value=0.0, max_value=200.0, allow_nan=False, allow_infinity=False),
+        steps=st.integers(min_value=1, max_value=25),
+    )
+    def test_no_oscillation_under_constant_ambient_light(self, ambient, steps):
+        """Property mirror of specs/DayNightExposure.tla NoOscillation invariant."""
+        ctrl = ExposureController()
+        # Exposure gain factor per rung: 1.0 in day, monotonically increasing with rung
+        gains = (1.0, 4.0, 8.0, 14.0, 24.0, 42.0, 64.0, 90.0)
+        flips = 0
+        for _ in range(steps):
+            prev_mode = ctrl.mode
+            rgb = min(255.0, ambient * gains[ctrl.exp_step])
+            p95 = min(255.0, rgb * 1.4)
+            ctrl.update(rgb, p95)
+            # TypeOK invariants
+            self.assertIn(ctrl.mode, ("day", "night"))
+            if ctrl.mode == "day":
+                self.assertEqual(ctrl.exp_step, 0)
+            else:
+                self.assertGreaterEqual(ctrl.exp_step, 1)
+                self.assertLessEqual(ctrl.exp_step, len(ctrl.ladder))
+            if ctrl.mode != prev_mode:
+                flips += 1
+        self.assertLessEqual(flips, 1)
+
+
+class TestAdaptiveDetectionCycle(unittest.TestCase):
+    @patch("cat_finder.time.sleep")
+    @patch("cat_finder.process_detection", return_value="tuni")
+    @patch("cat_finder.classify_request", return_value=("tuni", 0.94))
+    def test_night_mode_skips_confirm_sleep_when_exposure_exceeds_delay(self, mock_classify, mock_detect, mock_sleep):
+        ctrl = ExposureController()
+        ctrl.mode = "night"
+        ctrl.exp_step = 5  # 4s @ 16x (> 1.5s confirm_delay)
+
+        req1, req2 = MagicMock(), MagicMock()
+        req1.make_array.return_value = np.full((16, 16, 4), 40, dtype=np.uint8)
+        picam2 = MagicMock()
+        picam2.capture_request.side_effect = [req1, req2]
+
+        result = run_detection_cycle(
+            picam2, "imx", MagicMock(inference_rate=30.0), "data", "urls", "s3",
+            ["neither", "checo", "tuni"], "bucket",
+            duration_seconds=41, exposure_controller=ctrl,
+        )
+        self.assertEqual(result, "tuni")
+        mock_sleep.assert_not_called()
+        mock_classify.assert_called_once_with(req1, "imx", unittest.mock.ANY, ["neither", "checo", "tuni"], darkness_threshold=0)
+        mock_detect.assert_called_once_with(
+            req2, "imx", unittest.mock.ANY, "data", "urls", "s3", ["neither", "checo", "tuni"],
+            s3_bucket="bucket", is_button_triggered=False,
+            previous_label="tuni", darkness_threshold=0,
+            duration_seconds=41, imgs_dir=IMGS_DIR,
+        )
+        req1.release.assert_called_once()
+        req2.release.assert_called_once()
+
+    def test_capture_day_neither_sample_skips_dark_frame(self):
+        picam2 = MagicMock()
+        req = picam2.capture_request.return_value
+        img = np.zeros((16, 16, 4), dtype=np.uint8)
+        img[..., :3] = 2  # pitch black RGB
+        img[..., 3] = 255
+        req.make_array.return_value = img
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(capture_day_neither_sample(picam2, samples_dir=tmp))
+            self.assertEqual(os.listdir(tmp), [])
+        req.release.assert_called_once()
+
+    @patch("cat_finder.datetime")
+    def test_capture_adaptive_night_sample_saves_current_rung(self, mock_dt):
+        mock_dt.now.return_value = datetime(2026, 12, 26, 22, 15, 0)
+        ctrl = ExposureController()
+        ctrl.mode = "night"
+        ctrl.exp_step = 5  # 4s @ 16x
+        picam2 = MagicMock()
+        req = picam2.capture_request.return_value
+        img = np.full((16, 16, 3), 35, dtype=np.uint8)
+        req.make_array.return_value = img
+        with tempfile.TemporaryDirectory() as tmp:
+            path = capture_adaptive_night_sample(picam2, ctrl, samples_dir=tmp)
+            expected = os.path.join(tmp, "2026-12-26_22-15-00_exp4s_g16.jpg")
+            self.assertEqual(path, expected)
+            req.save.assert_called_once_with("main", expected)
+        req.release.assert_called_once()
+
+    def test_capture_adaptive_night_sample_skips_in_day_mode_or_blowout(self):
+        ctrl = ExposureController()
+        picam2 = MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(capture_adaptive_night_sample(picam2, ctrl, samples_dir=tmp))
+        picam2.capture_request.assert_not_called()
+
+        ctrl.mode = "night"
+        ctrl.exp_step = 2  # 500ms
+        req = picam2.capture_request.return_value
+        req.make_array.return_value = np.full((16, 16, 3), 250, dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(capture_adaptive_night_sample(picam2, ctrl, samples_dir=tmp))
+            self.assertEqual(os.listdir(tmp), [])
+        req.release.assert_called_once()
+
+    @patch("cat_finder.classify_request")
+    def test_day_mode_dark_streak_returns_none_then_enters_night(self, mock_classify):
+        ctrl = ExposureController()
+        picam2 = MagicMock()
+        intrinsics = MagicMock(inference_rate=30.0)
+
+        # Cycle 1: dark day frame (streak 1 -> stay in day, return 'none')
+        req1 = MagicMock()
+        req1.make_array.return_value = np.full((16, 16, 3), 3, dtype=np.uint8)
+        picam2.capture_request.side_effect = [req1]
+        res1 = run_detection_cycle(
+            picam2, "imx", intrinsics, "data", "urls", "s3",
+            ["neither", "checo", "tuni"], "bucket", exposure_controller=ctrl,
+        )
+        self.assertEqual(res1, "none")
+        self.assertEqual(ctrl.mode, "day")
+        mock_classify.assert_not_called()
+        req1.release.assert_called_once()
+
+        # Cycle 2: second dark frame -> enters night, applies controls, recaptures settled frame
+        req2_dark = MagicMock()
+        req2_dark.make_array.return_value = np.full((16, 16, 3), 3, dtype=np.uint8)
+        req2_night = MagicMock()
+        req2_night.make_array.return_value = np.full((16, 16, 3), 40, dtype=np.uint8)
+        picam2.capture_request.side_effect = [req2_dark, req2_night]
+        mock_classify.return_value = ("neither", 0.99)
+        with patch.object(ctrl, "apply_controls", return_value=True) as mock_apply:
+            res2 = run_detection_cycle(
+                picam2, "imx", intrinsics, "data", "urls", "s3",
+                ["neither", "checo", "tuni"], "bucket", exposure_controller=ctrl,
+            )
+        self.assertEqual(res2, "neither")
+        self.assertEqual(ctrl.mode, "night")
+        mock_apply.assert_called_once_with(picam2, intrinsics)
+        req2_dark.release.assert_called_once()
+        req2_night.release.assert_called_once()
+
+    @patch("cat_finder.classify_request")
+    def test_night_mode_pitch_black_at_max_rung_returns_none(self, mock_classify):
+        ctrl = ExposureController()
+        ctrl.mode = "night"
+        ctrl.exp_step = len(NIGHT_EXPOSURE_LADDER)
+        req = MagicMock()
+        req.make_array.return_value = np.full((16, 16, 3), 2, dtype=np.uint8)
+        picam2 = MagicMock()
+        picam2.capture_request.side_effect = [req]
+        res = run_detection_cycle(
+            picam2, "imx", MagicMock(inference_rate=30.0), "data", "urls", "s3",
+            ["neither", "checo", "tuni"], "bucket", exposure_controller=ctrl,
+        )
+        self.assertEqual(res, "none")
+        mock_classify.assert_not_called()
+        req.release.assert_called_once()
+
+    @patch("cat_finder.time.sleep")
+    @patch("cat_finder.process_detection", return_value="checo")
+    @patch("cat_finder.classify_request", return_value=("checo", 0.95))
+    def test_night_mode_short_rung_sleeps_remaining_confirm_delay(self, mock_classify, mock_detect, mock_sleep):
+        ctrl = ExposureController()
+        ctrl.mode = "night"
+        ctrl.exp_step = 2  # 500ms -> sleep 1.5 - 0.5 = 1.0s
+        req1, req2 = MagicMock(), MagicMock()
+        req1.make_array.return_value = np.full((16, 16, 3), 40, dtype=np.uint8)
+        picam2 = MagicMock()
+        picam2.capture_request.side_effect = [req1, req2]
+        res = run_detection_cycle(
+            picam2, "imx", MagicMock(inference_rate=30.0), "data", "urls", "s3",
+            ["neither", "checo", "tuni"], "bucket", confirm_delay=1.5, exposure_controller=ctrl,
+        )
+        self.assertEqual(res, "checo")
+        mock_sleep.assert_called_once_with(1.0)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(__file__))
 
 import torch
+from hypothesis import given, settings, strategies as st
 
 from dataset_utils import (
     CLASSES,
@@ -154,6 +155,63 @@ class TestBurstNames(unittest.TestCase):
         self.assertIsNone(BURST_NAME_RE.match("tuni_night_4s_g16_a.jpg"))
         self.assertIsNone(BURST_NAME_RE.match("2026-12-22_18-03-27_07_manual_4s_g16.jpg"))
         self.assertIsNone(BURST_NAME_RE.match("2026-12-22_18-03-27_dog_night_4s_g16.jpg"))
+
+
+@st.composite
+def manifest_dataset(draw):
+    n_days = draw(st.integers(min_value=2, max_value=12))
+    rows = []
+    idx = 0
+    for d in range(n_days):
+        date = f"2026-12-{d + 1:02d}"
+        count = draw(st.integers(min_value=1, max_value=5))
+        for _ in range(count):
+            lbl = draw(st.sampled_from(CLASSES))
+            lighting = draw(st.sampled_from(("day", "night")))
+            rows.append(make_row(f"{date}_{idx:03d}.jpg", date, label=lbl, lighting=lighting, verified="true"))
+            idx += 1
+    return rows
+
+
+class TestDatasetProperties(unittest.TestCase):
+    @settings(max_examples=75, deadline=None)
+    @given(
+        rows=manifest_dataset(),
+        val_fraction=st.floats(min_value=0.1, max_value=0.45),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def test_split_by_date_invariants(self, rows, val_fraction, seed):
+        train_rows, val_rows = split_by_date(rows, val_fraction=val_fraction, seed=seed)
+        train_dates = {r["date"] for r in train_rows}
+        val_dates = {r["date"] for r in val_rows}
+        # Zero calendar-day leakage across train and val.
+        self.assertEqual(train_dates & val_dates, set())
+        # Exact partition (no dropped or duplicated images).
+        self.assertEqual(len(train_rows) + len(val_rows), len(rows))
+        self.assertEqual(
+            sorted(r["filename"] for r in train_rows + val_rows),
+            sorted(r["filename"] for r in rows),
+        )
+        # Non-empty train and val whenever there are 2+ dates.
+        self.assertGreater(len(train_rows), 0)
+        self.assertGreater(len(val_rows), 0)
+
+    @settings(max_examples=50, deadline=None)
+    @given(
+        verified_label=st.sampled_from(CLASSES),
+        incoming_label=st.sampled_from(CLASSES),
+    )
+    def test_merge_manifest_idempotent_and_preserves_verified(self, verified_label, incoming_label):
+        existing = [make_row("img.jpg", "2026-12-21", label=verified_label, verified="true")]
+        incoming = [make_row("img.jpg", "2026-12-21", label=incoming_label, verified="false")]
+        merged1, added1, _ = merge_manifest_rows(existing, incoming)
+        merged2, added2, updated2 = merge_manifest_rows(merged1, incoming)
+        self.assertEqual(added1, 0)
+        self.assertEqual(added2, 0)
+        self.assertEqual(updated2, 0)
+        self.assertEqual(merged1[0]["label"], verified_label)
+        self.assertEqual(merged1[0]["verified"], "true")
+        self.assertEqual(merged2, merged1)
 
 
 if __name__ == "__main__":

@@ -192,8 +192,11 @@ def split_by_date(rows, val_fraction=0.2, seed=42):
         ) and all(total_by_bucket[b] >= 2 for b in day_buckets)
 
         # Score how much putting this day in val moves us toward target_val.
+        # Normalizing by target_val[b] prevents large buckets (e.g. neither_night)
+        # from drowning out smaller multi-day buckets (e.g. tuni_night).
         need_val = sum(
-            max(0, target_val[b] - val_counts[b]) - max(0, (val_counts[b] + c) - target_val[b])
+            (max(0, target_val[b] - val_counts[b]) - max(0, (val_counts[b] + c) - target_val[b]))
+            / max(1, target_val[b])
             for b, c in day_buckets.items()
         )
         if can_go_val and need_val > 0:

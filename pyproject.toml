@@ -11,6 +11,7 @@ dependencies = []
 [dependency-groups]
 dev = [
     "pytest>=8",
+    "hypothesis>=6.100",
     "numpy>=1.26",
     "boto3>=1.34",
     "python-dotenv>=1.0",
@@ -25,7 +26,7 @@ mutation-agent = { git = "https://github.com/trbarron/mutation-agent.git", rev =
 
 [tool.pytest.ini_options]
 testpaths = ["test_cat_finder.py", "lambda"]
-norecursedirs = ["mutants", ".mutation_agent_cache", ".agentic_testing_cache", ".claude"]
+norecursedirs = ["mutants", ".mutation_agent_cache", ".agentic_testing_cache", ".claude", ".hypothesis"]
 
 [tool.mutmut]
 source_paths = ["cat_finder.py"]
