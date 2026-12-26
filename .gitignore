@@ -30,3 +30,4 @@ training/.venv/
 training/data/
 training/runs/
 specs/*_TTrace_*.tla
+specs/*_TTrace_*.bin
