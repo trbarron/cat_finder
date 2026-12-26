@@ -68,10 +68,14 @@ HTML_PAGE = """<!doctype html>
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #2b313f; color: #fff; margin: 0 4px; font-size: 12px; }
   .hint { text-align: center; font-size: 12px; color: #9ca3af; margin-top: 12px; }
   .empty { text-align: center; padding: 48px 16px; color: #9ca3af; background: #181b22; border-radius: 12px; border: 1px solid #2a2f3a; }
+  .banner { display: none; margin-bottom: 12px; padding: 10px 14px; border-radius: 8px; font-size: 13px; font-weight: 600; }
+  .banner.ok { display: block; background: #14532d; border: 1px solid #22c55e; color: #dcfce7; }
+  .banner.err { display: block; background: #7f1d1d; border: 1px solid #ef4444; color: #fee2e2; }
 </style>
 </head>
 <body>
 <div class="wrap">
+  <div id="banner" class="banner"></div>
   <div class="topbar">
     <div class="controls">
       <strong style="font-size:15px;margin-right:6px">Cat Finder Reviewer</strong>
@@ -100,8 +104,25 @@ let mode = 'grid';
 let filter = '__INITIAL_FILTER__';
 let pageItems = [];
 let pendingOverrides = {};
+let bannerTimer = null;
 
 document.getElementById('filterSel').value = filter;
+
+function showBanner(msg, isError) {
+  const el = document.getElementById('banner');
+  el.textContent = msg;
+  el.className = 'banner ' + (isError ? 'err' : 'ok');
+  if (bannerTimer) clearTimeout(bannerTimer);
+  if (!isError) {
+    bannerTimer = setTimeout(() => { el.className = 'banner'; }, 2500);
+  }
+}
+
+function updateApproveButton() {
+  const btn = document.getElementById('btnApprovePage');
+  const changed = Object.keys(pendingOverrides).length;
+  btn.textContent = changed > 0 ? `[A] Verify page (${changed} edited)` : '[A] Verify page';
+}
 
 function setMode(m) {
   mode = m;
@@ -114,15 +135,24 @@ function setMode(m) {
 function setFilter(f) {
   filter = f;
   pendingOverrides = {};
+  updateApproveButton();
   load();
 }
 
 async function load() {
   const limit = mode === 'grid' ? 24 : 1;
-  const res = await fetch(`/api/batch?filter=${encodeURIComponent(filter)}&limit=${limit}`);
-  const data = await res.json();
+  let data;
+  try {
+    const res = await fetch(`/api/batch?filter=${encodeURIComponent(filter)}&limit=${limit}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    data = await res.json();
+  } catch (err) {
+    showBanner(`Connection error: reviewer server unreachable (${err.message}). Edits will not save until it is restarted.`, true);
+    return;
+  }
   pageItems = data.items || [];
   pendingOverrides = {};
+  updateApproveButton();
   document.getElementById('stats').textContent =
     `Remaining: ${data.remaining} | Verified: ${data.verified}/${data.total} (neither:${data.counts.neither||0} checo:${data.counts.checo||0} tuni:${data.counts.tuni||0} skip:${data.counts.skip||0})`;
 
@@ -191,6 +221,7 @@ function setTile(idx, lbl) {
     const name = ['neither','checo','tuni','skip'][i];
     btn.className = 'pill' + (name === lbl ? ' on-' + name : '');
   });
+  updateApproveButton();
 }
 
 function cycleTile(idx) {
@@ -199,30 +230,47 @@ function cycleTile(idx) {
   setTile(idx, order[(order.indexOf(cur) + 1) % order.length]);
 }
 
+async function postJson(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body || {})
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return await res.json();
+}
+
 async function approvePage() {
   if (!pageItems.length) return;
   const updates = pageItems.map(it => ({filename: it.filename, label: effectiveLabel(it)}));
-  await fetch('/api/batch_label', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({updates})
-  });
-  await load();
+  try {
+    const result = await postJson('/api/batch_label', {updates});
+    showBanner(`Saved ${result.applied} verified labels to manifest.csv`, false);
+    await load();
+  } catch (err) {
+    showBanner(`Save FAILED — nothing was written (${err.message}). Check if review_labels.py is still running.`, true);
+  }
 }
 
 async function labelSingle(lbl) {
   if (!pageItems.length) return;
-  await fetch('/api/batch_label', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({updates: [{filename: pageItems[0].filename, label: lbl}]})
-  });
-  await load();
+  try {
+    await postJson('/api/batch_label', {updates: [{filename: pageItems[0].filename, label: lbl}]});
+    showBanner(`Saved "${lbl}" to manifest.csv`, false);
+    await load();
+  } catch (err) {
+    showBanner(`Save FAILED — nothing was written (${err.message}).`, true);
+  }
 }
 
 async function undo() {
-  await fetch('/api/undo', {method: 'POST'});
-  await load();
+  try {
+    const result = await postJson('/api/undo', {});
+    showBanner(result.restored ? `Undid ${result.restored} label(s)` : 'Nothing to undo', false);
+    await load();
+  } catch (err) {
+    showBanner(`Undo FAILED (${err.message}).`, true);
+  }
 }
 
 document.addEventListener('keydown', (e) => {
@@ -305,6 +353,19 @@ def undo_last_batch(rows, history):
     return restored
 
 
+def reload_if_changed(state, manifest_path):
+    """Reload manifest rows if another process (e.g. collect_dataset.py) updated the file."""
+    try:
+        mtime = os.path.getmtime(manifest_path)
+    except OSError:
+        return False
+    if state.get("mtime") != mtime:
+        state["rows"] = load_manifest(manifest_path)
+        state["mtime"] = mtime
+        return True
+    return False
+
+
 def make_handler(state, initial_filter="unverified", data_dir=DATA_DIR, manifest_path=MANIFEST_PATH):
     page_bytes = HTML_PAGE.replace("__INITIAL_FILTER__", initial_filter).encode("utf-8")
 
@@ -331,6 +392,7 @@ def make_handler(state, initial_filter="unverified", data_dir=DATA_DIR, manifest
                 return
 
             if parsed.path == "/api/batch":
+                reload_if_changed(state, manifest_path)
                 qs = urllib.parse.parse_qs(parsed.query)
                 fmode = qs.get("filter", ["unverified"])[0]
                 limit = max(1, min(60, int(qs.get("limit", ["24"])[0])))
@@ -367,17 +429,21 @@ def make_handler(state, initial_filter="unverified", data_dir=DATA_DIR, manifest
             length = int(self.headers.get("Content-Length", 0))
             payload = json.loads(self.rfile.read(length) or b"{}")
             if self.path == "/api/batch_label":
+                reload_if_changed(state, manifest_path)
                 updates = payload.get("updates", [])
                 applied = apply_batch_updates(state["rows"], state["history"], updates)
                 if applied:
                     save_manifest(manifest_path, state["rows"])
+                    state["mtime"] = os.path.getmtime(manifest_path)
                 self._send_json({"ok": True, "applied": applied})
                 return
 
             if self.path == "/api/undo":
+                reload_if_changed(state, manifest_path)
                 restored = undo_last_batch(state["rows"], state["history"])
                 if restored:
                     save_manifest(manifest_path, state["rows"])
+                    state["mtime"] = os.path.getmtime(manifest_path)
                 self._send_json({"ok": True, "restored": restored})
                 return
 
@@ -409,7 +475,7 @@ def main():
     if not rows:
         raise SystemExit(f"No rows found in {MANIFEST_PATH}. Run collect_dataset.py first.")
 
-    state = {"rows": rows, "history": []}
+    state = {"rows": rows, "history": [], "mtime": os.path.getmtime(MANIFEST_PATH)}
     server = HTTPServer((args.host, args.port), make_handler(state, initial_filter=args.filter))
     print(f"Label reviewer running at http://127.0.0.1:{args.port}")
     if args.host == "0.0.0.0":

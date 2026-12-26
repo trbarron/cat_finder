@@ -19,7 +19,7 @@ from dataset_utils import (
     subsample_naps,
 )
 from model import CatClassifier, SoftmaxClassifier
-from review_labels import apply_batch_updates, filter_rows, undo_last_batch
+from review_labels import apply_batch_updates, filter_rows, reload_if_changed, undo_last_batch
 from collect_dataset import BURST_NAME_RE
 
 
@@ -131,6 +131,18 @@ class TestReviewLabels(unittest.TestCase):
         self.assertEqual(rows[0]["label"], "checo")
         self.assertEqual(rows[0]["verified"], "false")
         self.assertEqual(len(filter_rows(rows, "auto_checo")), 2)
+
+    def test_reload_if_changed_picks_up_external_manifest_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "manifest.csv")
+            save_manifest(path, [make_row("a.jpg", "2026-12-20")])
+            state = {"rows": load_manifest(path), "mtime": os.path.getmtime(path)}
+            self.assertFalse(reload_if_changed(state, path))
+
+            save_manifest(path, [make_row("a.jpg", "2026-12-20"), make_row("b.jpg", "2026-12-21")])
+            os.utime(path, (state["mtime"] + 5, state["mtime"] + 5))
+            self.assertTrue(reload_if_changed(state, path))
+            self.assertEqual(len(state["rows"]), 2)
 
 
 class TestBurstNames(unittest.TestCase):
