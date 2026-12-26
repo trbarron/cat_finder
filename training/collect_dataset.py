@@ -129,7 +129,9 @@ def sync_pi(pi_host, remote_dir):
         dest = os.path.join(RAW_DIR, source_name)
         os.makedirs(dest, exist_ok=True)
         remote = f"{pi_host}:{remote_dir.rstrip('/')}/{folder}/"
-        cmd = ["rsync", "-az", "--ignore-missing-args", "--include=*.jpg", "--exclude=*", remote, f"{dest}/"]
+        ssh_cmd = "ssh -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3"
+        cmd = ["rsync", "-a", "--bwlimit=1000", "--timeout=30", "-e", ssh_cmd, "--ignore-missing-args",
+               "--include=*.jpg", "--exclude=*", remote, f"{dest}/"]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode not in (0, 23):  # 23 = remote folder may not exist yet
             print(f"Warning: rsync {remote} exited {res.returncode}: {res.stderr.strip()}")
@@ -168,8 +170,9 @@ def sync_pi_bursts(pi_host, remote_dir):
     dest = os.path.join(RAW_DIR, "pi_burst")
     os.makedirs(dest, exist_ok=True)
     remote = f"{pi_host}:{remote_dir.rstrip('/')}/long_exposure_samples/"
-    cmd = ["rsync", "-azm", "--ignore-missing-args", "--include=*/", "--include=*_night_*.jpg",
-           "--exclude=*", remote, f"{dest}/"]
+    ssh_cmd = "ssh -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3"
+    cmd = ["rsync", "-am", "--bwlimit=1000", "--timeout=30", "-e", ssh_cmd, "--ignore-missing-args",
+           "--include=*/", "--include=*_night_*.jpg", "--exclude=*", remote, f"{dest}/"]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode not in (0, 23):
         print(f"Warning: rsync {remote} exited {res.returncode}: {res.stderr.strip()}")
