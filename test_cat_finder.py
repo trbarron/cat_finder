@@ -30,6 +30,7 @@ from cat_finder import (
     DARKNESS_THRESHOLD,
     DAY_NEITHER_MIN_RGB,
     DAY_RGB_DARK_THRESHOLD,
+    DEFAULT_DAY_FRAME_RATE,
     IMGS_DIR,
     MAX_ENTRY_SECONDS,
     NIGHT_BLOWOUT_RGB_MEAN,
@@ -57,6 +58,7 @@ from cat_finder import (
     connect_gpio,
     create_aws_clients,
     create_camera,
+    day_frame_rate,
     day_neither_sample_collection_enabled,
     frame_rgb_stats,
     get_label,
@@ -868,16 +870,50 @@ class TestLoadModel(unittest.TestCase):
 
 
 class TestCamera(unittest.TestCase):
+    def test_day_frame_rate_env_parsing_and_cap(self):
+        intrinsics = MagicMock(inference_rate=30.0)
+        with patch.dict("os.environ", {}, clear=True), patch("builtins.print") as mock_print:
+            self.assertEqual(day_frame_rate(intrinsics), DEFAULT_DAY_FRAME_RATE)
+            mock_print.assert_not_called()
+        for val, expected in [("1", 1.0), ("2", 2.0), ("5.5", 5.5), ("30", 30.0), ("60", 30.0)]:
+            with self.subTest(val=val):
+                with patch.dict("os.environ", {"DAY_FRAME_RATE": val}, clear=True):
+                    self.assertEqual(day_frame_rate(intrinsics), expected)
+        for bad in ("0", "-2", "abc", "nan", "inf"):
+            with self.subTest(bad=bad):
+                with patch.dict("os.environ", {"DAY_FRAME_RATE": bad}, clear=True):
+                    self.assertEqual(day_frame_rate(intrinsics), DEFAULT_DAY_FRAME_RATE)
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(day_frame_rate(MagicMock(inference_rate=1.0)), 1.0)
+            self.assertEqual(day_frame_rate(MagicMock(inference_rate=0)), DEFAULT_DAY_FRAME_RATE)
+
     @patch('cat_finder.Picamera2')
-    def test_create_camera_uses_network_frame_rate(self, mock_picam):
+    def test_create_camera_uses_day_frame_rate(self, mock_picam):
         imx500 = MagicMock(camera_num=1)
         intrinsics = MagicMock(inference_rate=30)
-        picam2, config = create_camera(imx500, intrinsics)
+        with patch.dict("os.environ", {}, clear=True):
+            picam2, config = create_camera(imx500, intrinsics)
         mock_picam.assert_called_once_with(1)
         picam2.create_preview_configuration.assert_called_once_with(
-            controls={"FrameRate": 30}, buffer_count=CAMERA_BUFFER_COUNT
+            controls={"FrameRate": DEFAULT_DAY_FRAME_RATE}, buffer_count=CAMERA_BUFFER_COUNT
         )
         self.assertIs(config, picam2.create_preview_configuration.return_value)
+
+    @patch('cat_finder.Picamera2')
+    def test_create_camera_honors_day_frame_rate_env(self, mock_picam):
+        imx500 = MagicMock(camera_num=1)
+        intrinsics = MagicMock(inference_rate=30)
+        with patch.dict("os.environ", {"DAY_FRAME_RATE": "5"}, clear=True):
+            picam2, _ = create_camera(imx500, intrinsics)
+        picam2.create_preview_configuration.assert_called_once_with(
+            controls={"FrameRate": 5.0}, buffer_count=CAMERA_BUFFER_COUNT
+        )
+        mock_picam.reset_mock()
+        with patch.dict("os.environ", {"DAY_FRAME_RATE": "60"}, clear=True):
+            picam2, _ = create_camera(imx500, intrinsics)
+        picam2.create_preview_configuration.assert_called_once_with(
+            controls={"FrameRate": 30.0}, buffer_count=CAMERA_BUFFER_COUNT
+        )
 
     def test_start_camera_sets_aspect_ratio_only_when_asked(self):
         for preserve in (True, False):
@@ -1032,7 +1068,7 @@ class TestNightSampleCollection(unittest.TestCase):
                 }),
                 call({
                     "AeEnable": True,
-                    "FrameDurationLimits": (33_333, 33_333),
+                    "FrameDurationLimits": (500_000, 500_000),
                 }),
             ])
             for req in (unsettled, settled, final_req, *drain_reqs):
@@ -1061,7 +1097,7 @@ class TestNightSampleCollection(unittest.TestCase):
             self.assertEqual(os.listdir(tmp), [])
         self.assertEqual(picam2.set_controls.call_args_list[-1], call({
             "AeEnable": True,
-            "FrameDurationLimits": (33_333, 33_333),
+            "FrameDurationLimits": (500_000, 500_000),
         }))
 
     def test_capture_night_sample_restores_day_mode_on_error(self):
@@ -1074,7 +1110,7 @@ class TestNightSampleCollection(unittest.TestCase):
             self.assertIsNone(capture_night_sample(picam2, intrinsics, samples_dir=tmp))
         self.assertEqual(picam2.set_controls.call_args_list[-1], call({
             "AeEnable": True,
-            "FrameDurationLimits": (33_333, 33_333),
+            "FrameDurationLimits": (500_000, 500_000),
         }))
 
 
@@ -1536,11 +1572,21 @@ class TestExposureController(unittest.TestCase):
             self.assertTrue(ctrl.apply_controls(picam2, intrinsics))
         picam2.set_controls.assert_called_once_with({
             "AeEnable": True,
-            "FrameDurationLimits": (33_333, 33_333),
+            "FrameDurationLimits": (500_000, 500_000),
         })
         for req in drain:
             req.release.assert_called_once()
         mock_notify.assert_called_once_with("WATCHDOG=1")
+
+        # Verify DAY_FRAME_RATE env var overrides the day FrameDurationLimits
+        picam2.reset_mock()
+        picam2.capture_request.side_effect = [MagicMock() for _ in range(CAMERA_BUFFER_COUNT)]
+        with patch.dict("os.environ", {"DAY_FRAME_RATE": "5"}, clear=True), patch("cat_finder.sd_notify"):
+            self.assertTrue(ctrl.apply_controls(picam2, intrinsics))
+        picam2.set_controls.assert_called_once_with({
+            "AeEnable": True,
+            "FrameDurationLimits": (200_000, 200_000),
+        })
 
     @settings(max_examples=80, deadline=None)
     @given(

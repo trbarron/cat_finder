@@ -2,6 +2,7 @@ import numpy as np
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+import math
 import os
 from datetime import datetime
 import signal
@@ -48,6 +49,7 @@ MAX_ENTRY_SECONDS = 120
 CONFIRM_DELAY_SECONDS = 1.5
 CONFIDENCE_THRESHOLD = 0.75
 CAMERA_BUFFER_COUNT = 4
+DEFAULT_DAY_FRAME_RATE = 2.0
 NIGHT_SAMPLE_INTERVAL_SECONDS = 300
 NIGHT_SAMPLE_MAX_FILES = 1000
 NIGHT_EXPOSURE_US = 4_000_000
@@ -213,8 +215,9 @@ class ExposureController:
     def apply_controls(self, picam2, intrinsics, max_settle=NIGHT_SETTLE_MAX_FRAMES) -> bool:
         """Push the current mode/rung to Picamera2 and wait for exposure to settle."""
         if self.mode == "day":
-            day_us = round(1_000_000 / intrinsics.inference_rate)
-            print("ExposureController: switching to Day auto mode")
+            fps = day_frame_rate(intrinsics)
+            day_us = round(1_000_000 / fps)
+            print(f"ExposureController: switching to Day auto mode ({fps:g} fps)")
             picam2.set_controls({
                 "AeEnable": True,
                 "FrameDurationLimits": (day_us, day_us),
@@ -523,7 +526,7 @@ def create_camera(imx500, intrinsics):
     """Return (picam2, config) for the camera the network runs on."""
     picam2 = Picamera2(imx500.camera_num)
     config = picam2.create_preview_configuration(
-        controls={"FrameRate": intrinsics.inference_rate},
+        controls={"FrameRate": day_frame_rate(intrinsics)},
         buffer_count=CAMERA_BUFFER_COUNT,
     )
     return picam2, config
@@ -681,7 +684,7 @@ def capture_night_sample(picam2, intrinsics, samples_dir=NIGHT_SAMPLES_DIR,
         return None
 
     frame_us = exposure_us + 20_000
-    day_us = round(1_000_000 / intrinsics.inference_rate)
+    day_us = round(1_000_000 / day_frame_rate(intrinsics))
     print(f"Capturing night training sample ({exposure_us // 1_000_000}s @ {gain}x)...")
     try:
         picam2.set_controls({
@@ -732,6 +735,25 @@ def capture_night_sample(picam2, intrinsics, samples_dir=NIGHT_SAMPLES_DIR,
         for _ in range(CAMERA_BUFFER_COUNT):
             req = picam2.capture_request()
             req.release()
+
+
+def day_frame_rate(intrinsics):
+    """Return daytime FPS from DAY_FRAME_RATE, defaulting to DEFAULT_DAY_FRAME_RATE and capped by model rate."""
+    raw = os.getenv("DAY_FRAME_RATE", "").strip()
+    fps = DEFAULT_DAY_FRAME_RATE
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed > 0 and math.isfinite(parsed):
+                fps = parsed
+            else:
+                print(f"Warning: invalid DAY_FRAME_RATE={raw!r}; using {DEFAULT_DAY_FRAME_RATE:g} fps")
+        except ValueError:
+            print(f"Warning: invalid DAY_FRAME_RATE={raw!r}; using {DEFAULT_DAY_FRAME_RATE:g} fps")
+    max_rate = getattr(intrinsics, "inference_rate", None)
+    if isinstance(max_rate, (int, float)) and max_rate > 0:
+        fps = min(fps, float(max_rate))
+    return fps
 
 
 def adaptive_night_mode_enabled():
@@ -823,7 +845,7 @@ def main():
     sd_notify("READY=1")
 
     mode_desc = "adaptive Day/Night exposure" if adaptive_night else "darkness filter"
-    print(f"Starting cat detection with {mode_desc}...")
+    print(f"Starting cat detection with {mode_desc} (day {day_frame_rate(intrinsics):g} fps)...")
     last_cycle_time = None
     last_night_sample_time = None
     last_day_neither_sample_time = None
